@@ -35,6 +35,7 @@ from slora.common.prefix_modes import (
     FULL_REPREFILL, FULL_RECONSTRUCT, LAYER_SERIAL, LAYER_SERIAL_BINGXING, LAYER_RETAINED, LAYER_PREFETCH, LAYER_ADAPTIVE,
     CPU_MODES, CPU_FIXED, CPU_FIXED_R64, CPU_PIN_COUNTS, ACTIVE_REPREFILL, FULL_PROMPT_MODES, PREFILL_BUILD_MODES, PREFIX_MODES,
     normalize_prefix_mode, STREAMED_RECONSTRUCT_LAYOUTS, B_FIRST_LAYOUTS,
+    add_reconstruction_arguments, resolve_reconstruction_options,
 )
 from slora.common.space_plan_config import add_space_plan_arguments, space_plan_command, space_plan_options
 from benchmarks.saturation_cycles import decode_cache_entries, summarize_cycles
@@ -363,6 +364,19 @@ def summarize(results, args):
     )
 
 
+def reconstruction_configurations(rows):
+    configs = []
+    for row in rows:
+        for device in row["per_rank"]:
+            kernel = device.get("reconstruction_kernel")
+            if kernel is not None:
+                config = dict(kernel=kernel, workers=device.get("reconstruction_workers"),
+                              **(device.get("reconstruction_profile") or {}))
+                if config not in configs:
+                    configs.append(config)
+    return sorted(configs, key=lambda cfg: (cfg["kernel"], cfg.get("rank", 0), cfg["workers"] or 0))
+
+
 def telemetry_summary(path, origin, args, result):
     rows = [json.loads(line) for line in path.read_text().splitlines() if line.strip()]
     window = [row for row in rows
@@ -380,10 +394,7 @@ def telemetry_summary(path, origin, args, result):
         accesses = cache["batch_unique_hits"] + cache["batch_unique_misses"]
         cache["hit_ratio"] = cache["batch_unique_hits"] / accesses if accesses else None
     summary = dict(
-        reconstruction_configurations=[dict(kernel=kernel, workers=workers) for kernel, workers in sorted({
-            (rank["reconstruction_kernel"], rank.get("reconstruction_workers"))
-            for row in point for rank in row["per_rank"] if rank.get("reconstruction_kernel") is not None
-        })],
+        reconstruction_configurations=reconstruction_configurations(point),
         samples=len(window), sampling="low_frequency_after_forward_steps_not_time_weighted",
         waiting_nonempty_sample_fraction=fraction, end_of_window_waiting=end_backlog,
         backlogged_window=len(window) >= 5 and fraction >= 0.95 and end_backlog > 0,
@@ -480,6 +491,8 @@ def server_command(args, stats_path):
     if getattr(args, "max_active_loras", None) is not None:
         command.extend(["--max-active-loras", str(args.max_active_loras)])
     command.extend(["--lowra-reconstruction-kernel", args.reconstruction_kernel])
+    if getattr(args, "reconstruction_rank", None) is not None:
+        command.extend(["--lowra-reconstruction-rank", str(args.reconstruction_rank)])
     if args.mode == LAYER_ADAPTIVE:
         command.extend(space_plan_command(args))
     if args.reconstruction_workers is not None:
@@ -784,6 +797,8 @@ async def run_suite(args):
                                                     *(("slora/common/attentionstore.py",) if args.mode in ATTENTIONSTORE_MODES else ()),
                                                     *(("slora/common/layer_serial_attentionstore.py",)
                                                       if args.mode == LAYER_SERIAL_ATTENTIONSTORE else ()),
+                                                    *(("slora/common/layer_serial_bingxing.py",)
+                                                      if args.mode == LAYER_SERIAL_BINGXING else ()),
                                                     "slora/common/full_reconstruct.py",
                                                     "slora/common/prefix_modes.py",
                                                     "slora/common/cpu_baseline.py",
@@ -943,8 +958,7 @@ def parse_args():
     add_full_reconstruct_layout_argument(parser)
     parser.add_argument("--retain-layers", type=int, default=0,
                         help="First K prefix layers retained per active adapter in minikv-layer_retained.")
-    parser.add_argument("--reconstruction-kernel", choices=("auto", "bounded"), default="auto")
-    parser.add_argument("--reconstruction-workers", type=int, default=None)
+    add_reconstruction_arguments(parser)
     parser.add_argument("--retain-top-k", type=int, default=None,
                         help="Retain only the K adapters with the most active requests; omitted means all.")
     parser.add_argument("--pin-hot-adapters", type=int, default=0,
@@ -1052,6 +1066,9 @@ def parse_args():
         parser.error("fixed2 requires at least two adapters")
     try:
         space_plan_options(args)
+        args.reconstruction_kernel, args.reconstruction_rank = resolve_reconstruction_options(
+            args.mode, args.reconstruction_kernel, args.reconstruction_workers, args.reconstruction_rank,
+            full_reconstruct_layout=args.full_reconstruct_layout)
     except ValueError as exc:
         parser.error(str(exc))
     if args.mode == LAYER_ADAPTIVE and args.scheduler != "online":
@@ -1061,11 +1078,6 @@ def parse_args():
     if args.generation_max_new_tokens <= 0:
         parser.error("generation-max-new-tokens must be positive")
     args.output_length_admission = "hidden" if args.scheduler == "online" else "max_new_tokens_peak_reservation"
-    if args.reconstruction_kernel == "bounded" and args.mode not in (LAYER_SERIAL, LAYER_PREFETCH, LAYER_RETAINED, LAYER_ADAPTIVE):
-        parser.error("bounded reconstruction requires a layer mode")
-    if args.reconstruction_workers is not None and (
-            args.reconstruction_kernel != "bounded" or args.reconstruction_workers <= 0):
-        parser.error("reconstruction-workers requires bounded and a positive integer")
     args.adapter_base = args.adapter_base or ["dummy-lora-7b-rank-16"]
     serial = args.mode in (LAYER_SERIAL, LAYER_SERIAL_BINGXING, LAYER_SERIAL_ATTENTIONSTORE)
     ports = (8002, 28767, 14000) if args.mode == FULL_RECONSTRUCT else (

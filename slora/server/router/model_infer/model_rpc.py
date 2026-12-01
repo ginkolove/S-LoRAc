@@ -226,10 +226,16 @@ class ModelRpcServer(rpyc.Service):
                     pinned_lora_dirs=list(lora_rank_map)[:getattr(input_params, "lowra_pin_hot_adapters", 0)])
                 self.lowra_runtime = create_full_reconstruct_runtime(
                     layout, static_store, self.model.mem_manager, self.lowra_prefix_cache,
-                    kv_b_first=getattr(input_params, "streamed_kv_b_first", False))
+                    kv_b_first=getattr(input_params, "streamed_kv_b_first", False),
+                    reconstruction_kernel=getattr(input_params, "lowra_reconstruction_kernel", None),
+                    reconstruction_workers=getattr(input_params, "lowra_reconstruction_workers", None),
+                    reconstruction_rank=getattr(input_params, "lowra_reconstruction_rank", None))
             elif input_params.lowra_prefix_mode == LAYER_SERIAL_BINGXING:
                 self.lowra_runtime = LayerSerialBingxingRuntime(
-                    static_store, self.model.mem_manager, workspace_lora_limit=input_params.lowra_workspace_loras)
+                    static_store, self.model.mem_manager, workspace_lora_limit=input_params.lowra_workspace_loras,
+                    reconstruction_kernel=getattr(input_params, "lowra_reconstruction_kernel", None),
+                    reconstruction_workers=getattr(input_params, "lowra_reconstruction_workers", None),
+                    reconstruction_rank=getattr(input_params, "lowra_reconstruction_rank", None))
             elif input_params.lowra_prefix_mode == LAYER_ADAPTIVE:
                 self.lowra_prefix_cache = AdaptivePrefixKVCache(static_store.prefix_len, self.model.mem_manager)
                 self.lowra_runtime = AdaptiveLayerRuntime(

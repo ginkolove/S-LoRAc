@@ -16,6 +16,7 @@ sys.path.insert(0, str(ROOT))
 from slora.common.prefix_modes import (
     FULL_RECONSTRUCT, FULL_REPREFILL, LAYER_PREFETCH, LAYER_SERIAL, LAYER_RETAINED, LAYER_ADAPTIVE, normalize_prefix_mode,
     add_full_reconstruct_layout_argument, STREAMED_RECONSTRUCT_LAYOUTS, B_FIRST_LAYOUTS,
+    add_reconstruction_arguments, resolve_reconstruction_options,
     POOLED_MINI_LAYOUTS, TOKEN_ROW_MINI_LAYOUTS, PACKED_V1CACHE_LAYOUTS, PINGPONG_LAYOUTS, mini_kv_slots,
     LAYER_SERIAL_BINGXING, LAYER_SERIAL_ATTENTIONSTORE, layer_workspace_banks, prefix_storage_layout,
 )
@@ -29,6 +30,7 @@ def parse_args():
                         choices=("all", FULL_REPREFILL, FULL_RECONSTRUCT, LAYER_SERIAL, LAYER_SERIAL_BINGXING, LAYER_SERIAL_ATTENTIONSTORE, LAYER_PREFETCH,
                                  LAYER_RETAINED, LAYER_ADAPTIVE), default="all")
     parser.add_argument("--prefix-len", type=int, default=1440)
+    add_reconstruction_arguments(parser)
     add_full_reconstruct_layout_argument(parser)
     parser.add_argument("--query-len", type=int, default=480)
     parser.add_argument("--output-len", type=int, default=64)
@@ -48,6 +50,12 @@ def parse_args():
     parser.add_argument("--trace-dir", type=Path, help="Export a separate CUDA Chrome trace for each mode.")
     parser.add_argument("--output", type=Path, default=Path("lowra_layer_profile.json"))
     args = parser.parse_args()
+    try:
+        args.reconstruction_kernel, args.reconstruction_rank = resolve_reconstruction_options(
+            args.mode, args.reconstruction_kernel, args.reconstruction_workers, args.reconstruction_rank,
+            full_reconstruct_layout=args.full_reconstruct_layout)
+    except ValueError as exc:
+        parser.error(str(exc))
     if args.full_reconstruct_layout in B_FIRST_LAYOUTS:
         args.streamed_kv_b_first = True
     if args.streamed_kv_b_first and args.full_reconstruct_layout not in STREAMED_RECONSTRUCT_LAYOUTS:
@@ -189,10 +197,16 @@ def build_server(args):
         if args.mode == FULL_RECONSTRUCT:
             cache = FullReconstructPrefixKVCache(args.prefix_len, model.mem_manager,
                                                  pinned_lora_dirs=dirs[:getattr(args, "pin_hot_adapters", 0)])
-            runtime = create_full_reconstruct_runtime(layout, static, model.mem_manager, cache, profiler,
-                                                      kv_b_first=getattr(args, "streamed_kv_b_first", False))
+            runtime = create_full_reconstruct_runtime(
+                layout, static, model.mem_manager, cache, profiler, kv_b_first=getattr(args, "streamed_kv_b_first", False),
+                reconstruction_kernel=getattr(args, "reconstruction_kernel", None),
+                reconstruction_workers=getattr(args, "reconstruction_workers", None),
+                reconstruction_rank=getattr(args, "reconstruction_rank", None))
         elif args.mode == LAYER_SERIAL_BINGXING:
-            runtime = LayerSerialBingxingRuntime(static, model.mem_manager, profiler)
+            runtime = LayerSerialBingxingRuntime(static, model.mem_manager, profiler,
+                reconstruction_kernel=getattr(args, "reconstruction_kernel", None),
+                reconstruction_workers=getattr(args, "reconstruction_workers", None),
+                reconstruction_rank=getattr(args, "reconstruction_rank", None))
         elif args.mode == LAYER_ADAPTIVE:
             cache = AdaptivePrefixKVCache(args.prefix_len, model.mem_manager)
             runtime = AdaptiveLayerRuntime(static, model.mem_manager, cache, profiler,
@@ -398,10 +412,12 @@ def profile_one(args):
         prefix_bytes = args.prefix_len * (hot * retained + scratch_count) * cell_bytes
         retained_slots = hot * ((args.prefix_len * retained + memory.layer_num - 1) // memory.layer_num)
         prefix_backing_bytes += retained_slots * memory.layer_num * cell_bytes
+    profile = getattr(server.lowra_runtime, "last_reconstruction_profile", None)
     return dict(mode=args.mode, prefix_source=("ordinary_lora_prefill" if args.mode in FULL_REPREFILL_MODES
                                              else "attentionstore_dram" if args.mode == LAYER_SERIAL_ATTENTIONSTORE
                                              else "mini_kv_reconstruction"),
                 model_config=config, smoke=args.smoke,
+                **(dict(reconstruction_profile=profile) if args.mode == LAYER_SERIAL_BINGXING or profile is not None else {}),
                 config={key: str(value) if isinstance(value, Path) else value
                         for key, value in vars(args).items()},
                 torch_version=torch.__version__, triton_version=__import__("triton").__version__,

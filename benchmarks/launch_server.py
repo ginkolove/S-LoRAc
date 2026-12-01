@@ -6,7 +6,10 @@ from pathlib import Path
 
 from exp_suite import BASE_MODEL, LORA_DIR
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from slora.common.prefix_modes import PREFIX_MODES, FULL_REPREFILL, LAYER_ADAPTIVE, normalize_prefix_mode
+from slora.common.prefix_modes import (
+    PREFIX_MODES, FULL_RECONSTRUCT, FULL_REPREFILL, LAYER_ADAPTIVE, add_full_reconstruct_layout_argument,
+    add_reconstruction_arguments, normalize_prefix_mode, resolve_reconstruction_options,
+)
 from slora.common.space_plan_config import add_space_plan_arguments, space_plan_command
 
 
@@ -41,8 +44,8 @@ if __name__ == "__main__":
     parser.add_argument("--lowra-prefix-mode", type=normalize_prefix_mode,
                         choices=PREFIX_MODES, default=FULL_REPREFILL)
     parser.add_argument("--lowra-workspace-loras", type=int, default=None)
-    parser.add_argument("--lowra-reconstruction-kernel", choices=("auto", "bounded"), default="auto")
-    parser.add_argument("--lowra-reconstruction-workers", type=int, default=None)
+    add_full_reconstruct_layout_argument(parser)
+    add_reconstruction_arguments(parser, server=True)
     parser.add_argument("--lowra-retain-layers", type=int, default=0)
     parser.add_argument("--lowra-retain-top-k", type=int, default=None)
     parser.add_argument("--lowra-pin-hot-adapters", type=int, default=0)
@@ -51,6 +54,14 @@ if __name__ == "__main__":
     parser.add_argument("--print-only", action="store_true")
     add_space_plan_arguments(parser)
     args = parser.parse_args()
+    if args.full_reconstruct_layout != "resident" and (not args.enable_lowra or args.lowra_prefix_mode != FULL_RECONSTRUCT):
+        parser.error("the selected full reconstruction layout requires --enable-lowra --lowra-prefix-mode minikv-full_reconstruct")
+    try:
+        args.lowra_reconstruction_kernel, args.lowra_reconstruction_rank = resolve_reconstruction_options(
+            args.lowra_prefix_mode, args.lowra_reconstruction_kernel, args.lowra_reconstruction_workers,
+            args.lowra_reconstruction_rank, full_reconstruct_layout=args.full_reconstruct_layout)
+    except ValueError as exc:
+        parser.error(str(exc))
 
     base_model = args.model_dir or BASE_MODEL[args.model_setting]
     adapter_dirs = args.adapter_base or LORA_DIR[args.model_setting]
@@ -116,9 +127,15 @@ if __name__ == "__main__":
             cmd += " --enable-lowra"
             cmd += f" --lowra-shared-prefix-len {args.lowra_shared_prefix_len}"
             cmd += f" --lowra-prefix-mode {args.lowra_prefix_mode}"
+            if args.full_reconstruct_layout != "resident":
+                cmd += f" --full-reconstruct-layout {args.full_reconstruct_layout}"
+            if args.streamed_kv_b_first:
+                cmd += " --streamed-kv-b-first"
             if args.lowra_prefix_mode == LAYER_ADAPTIVE:
                 cmd += " " + " ".join(space_plan_command(args))
             cmd += f" --lowra-reconstruction-kernel {args.lowra_reconstruction_kernel}"
+            if args.lowra_reconstruction_rank is not None:
+                cmd += f" --lowra-reconstruction-rank {args.lowra_reconstruction_rank}"
             if args.lowra_reconstruction_workers is not None:
                 cmd += f" --lowra-reconstruction-workers {args.lowra_reconstruction_workers}"
             cmd += f" --lowra-retain-layers {args.lowra_retain_layers}"

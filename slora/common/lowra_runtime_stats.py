@@ -59,6 +59,9 @@ def snapshot(server):
     elif hasattr(runtime, "mini_h2d_bytes"):
         transfer = dict(streamed_mini_h2d_bytes=runtime.mini_h2d_bytes,
                         streamed_weight_h2d_bytes=runtime.weight_h2d_bytes)
+    profile = getattr(runtime, "last_reconstruction_profile", None)
+    if profile is not None:
+        transfer["reconstruction_profile"] = profile
     return dict(
         reconstruction_kernel=getattr(runtime, "last_reconstruction_kernel", None),
         reconstruction_workers=getattr(runtime, "last_reconstruction_workers", None),

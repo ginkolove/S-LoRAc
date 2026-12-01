@@ -144,10 +144,14 @@ run_layout() {
     local gpu=$1 layout=$2 dir=$3
     shift 3
     local uuid
+    local -a reconstruction=()
+    if [[ $layout == v1cache-jenga2 && $rank == 32 ]]; then
+        reconstruction=(--reconstruction-rank 32)
+    fi
     uuid=$(nvidia-smi -i "$gpu" --query-gpu=uuid --format=csv,noheader)
     [[ "$uuid" == GPU-* ]] || { echo "Cannot identify physical GPU $gpu." >&2; return 1; }
     CUDA_VISIBLE_DEVICES="$uuid" "$@" "$py" -u benchmarks/lowra_saturation_exp.py \
-        --mode minikv-full_reconstruct --full-reconstruct-layout "$layout" \
+        --mode minikv-full_reconstruct --full-reconstruct-layout "$layout" "${reconstruction[@]}" \
         --model-dir "$model" --dummy-adapters --adapter-base "dummy-lora-$size-rank-$rank" \
         --num-adapters "$adapters" --prefix-len "$prefix" --num-token "$LLAMA_POOL_TOKENS" \
         --workload-trace "$trace" --adapter-profile maf --maf-mapping top-n --data-seed 42 \

@@ -119,9 +119,9 @@ class CpuBaselineTests(unittest.TestCase):
             asyncio.run(router.wait_to_model_ready())
         self.assertEqual(worker.init_model.await_args.args[4], 65000)
 
-    def fixture(self, device, layout=CPU_BASELINE, heads=1, fragment_base=False):
+    def fixture(self, device, layout=CPU_BASELINE, heads=1, fragment_base=False, ranks=None, **runtime_options):
         width, prefix, layers = 32, 33, 3
-        ranks = {"a": 7, "b": 19}  # Rows straddle slot boundaries, each last page has padding.
+        ranks = ranks or {"a": 7, "b": 19}  # Rows straddle slot boundaries, each last page has padding.
         pool = MemoryAllocator(520, 520, torch.float16, heads, width // heads, layers, device=device)
         if fragment_base:
             first = pool.alloc(2 * prefix)
@@ -160,7 +160,7 @@ class CpuBaselineTests(unittest.TestCase):
                 SimpleNamespace(w_combined_home=w.pin_memory() if device == "cuda" else w) for w in weights])
         infer.load_adapters(list(adapters.values()))
         cache = FullReconstructPrefixKVCache(prefix, pool)
-        runtime = create_full_reconstruct_runtime(layout, store, pool, cache)
+        runtime = create_full_reconstruct_runtime(layout, store, pool, cache, **runtime_options)
         return pool, store, infer, cache, runtime, adapters
 
     def test_all_layers_ready_before_first_kernel_and_failed_build_releases_pages(self):
@@ -342,16 +342,22 @@ class CpuBaselineTests(unittest.TestCase):
 
     @unittest.skipUnless(torch.cuda.is_available(), "CUDA required for K/V stream dependencies")
     def test_jenga2_starts_k_before_value_upload_and_retries_a_partial_layer(self):
+        for kernel in (None, "auto"):
+            with self.subTest(kernel=kernel):
+                self._check_jenga2_upload_order(kernel)
+
+    def _check_jenga2_upload_order(self, selected_kernel):
         from slora.common import lowra_layer_runtime as layer_ops
         from slora.common.streamed_reconstruct import _AdapterUpload
 
-        pool, store, infer, cache, runtime, _ = self.fixture("cuda", V1CACHE_JENGA2)
+        pool, store, infer, cache, runtime, _ = self.fixture("cuda", V1CACHE_JENGA2, reconstruction_kernel=selected_kernel)
         requests = [dict(adapter_dir="b", input_id=[1])]
         rope = torch.ones(store.prefix_len, pool.head_dim // 2, dtype=pool.dtype, device=pool.device)
         store.bind_key_rope(rope, torch.zeros_like(rope))
         before = pool.mem_state.clone()
         upload_mini, blocks = store.upload_mini_layers, _AdapterUpload.blocks
-        kernel, fused_k = layer_ops.lowra_reconstruct_batched, layer_ops.reconstruct_paged_k_rope
+        kernel, fused_k, bounded = (layer_ops.lowra_reconstruct_batched, layer_ops.reconstruct_paged_k_rope,
+                                    layer_ops.reconstruct_paged_bounded)
         compute, stream_wait = torch.cuda.current_stream(), torch.cuda.Stream.wait_event
         storage = {tensor.data_ptr(): (name, layer) for name, bank in (("K", pool.key_buffer), ("V", pool.value_buffer))
                    for layer, tensor in enumerate(bank)}
@@ -371,17 +377,18 @@ class CpuBaselineTests(unittest.TestCase):
             steps.append((("MiniK", "MiniV")[side], layers[0]))
             return upload_mini(directory, runs, pool, layers, sides)
 
-        def reconstruct(base, mini, b_buffer, out, *args, **kwargs):
-            self.assertEqual(torch.cuda.current_stream(), compute)
-            steps.append(storage[out.data_ptr()])
-            return kernel(base, mini, b_buffer, out, *args, **kwargs)
-
-        def reconstruct_key(base, mini, b_buffer, out, *args, **kwargs):
-            self.assertEqual(torch.cuda.current_stream(), compute)
-            bank, layer = storage[out.data_ptr()]
-            self.assertEqual(bank, "K")
-            steps.append(("K+RoPE", layer))
-            return fused_k(base, mini, b_buffer, out, *args, **kwargs)
+        def observe(operation):
+            def reconstruct(base, mini, b_buffer, out, *args, **kwargs):
+                self.assertEqual(torch.cuda.current_stream(), compute)
+                bank, layer = storage[out.data_ptr()]
+                if selected_kernel is None:
+                    self.assertIs(operation, bounded)
+                    self.assertIs(kwargs["cos"], store.key_rope_cos if bank == "K" else None)
+                else:
+                    self.assertIs(operation, fused_k if bank == "K" else kernel)
+                steps.append(("K+RoPE" if bank == "K" else "V", layer))
+                return operation(base, mini, b_buffer, out, *args, **kwargs)
+            return reconstruct
 
         def wait(stream, event):
             steps.append("compute wait" if stream == compute else "copy wait")
@@ -399,8 +406,9 @@ class CpuBaselineTests(unittest.TestCase):
         self.assertIn("b", infer.pending_weights)
         runtime.reset_transfer_stats()
         with patch.object(store, "upload_mini_layers", mini), patch.object(_AdapterUpload, "blocks", weights), \
-                patch.object(layer_ops, "lowra_reconstruct_batched", reconstruct), \
-                patch.object(layer_ops, "reconstruct_paged_k_rope", reconstruct_key), \
+                patch.object(layer_ops, "lowra_reconstruct_batched", observe(kernel)), \
+                patch.object(layer_ops, "reconstruct_paged_k_rope", observe(fused_k)), \
+                patch.object(layer_ops, "reconstruct_paged_bounded", observe(bounded)), \
                 patch.object(layer_ops, "rotate_delta_k_add_base", side_effect=AssertionError("unexpected separate RoPE")), \
                 patch.object(torch.cuda.Stream, "wait_event", wait):
             runtime.acquire_many(requests, infer)
@@ -416,6 +424,40 @@ class CpuBaselineTests(unittest.TestCase):
         self.assertEqual(runtime.weight_h2d_bytes, 16 * rank * pool.cell_size * store.layer_num)
         self.assertNotIn("b", infer.pending_weights)
         self.assertEqual(pool.can_use_mem_size, int(before.sum()) - store.prefix_len)
+
+    @unittest.skipUnless(torch.cuda.is_available(), "CUDA required for cold prefix reconstruction")
+    def test_jenga2_rank32_tuning_uses_only_misses_and_skips_hits(self):
+        from slora.common import lowra_layer_runtime as layer_ops
+
+        pool, store, infer, cache, runtime, _ = self.fixture(
+            "cuda", V1CACHE_JENGA2, ranks={"a": 3, "b": 32}, reconstruction_rank=32)
+        angles = torch.randn(store.prefix_len, pool.head_dim // 2, device=pool.device)
+        store.bind_key_rope(angles.cos().half(), angles.sin().half())
+        reqs = [dict(adapter_dir=d, input_id=[1]) for d in ("a", "b")]
+        sms = torch.cuda.get_device_properties(pool.device).multi_processor_count
+        with patch.object(layer_ops, "reconstruct_paged_bounded", wraps=layer_ops.reconstruct_paged_bounded) as project:
+            first = runtime.acquire_many(reqs, infer)
+            self.assertEqual(runtime.last_reconstruction_profile, dict(rank=64, k_workers=12*sms, v_workers=12*sms))
+            self.assertEqual(project.call_count, 2 * store.layer_num)
+            self.assertTrue(all(not call.kwargs["uniform_rank"] for call in project.call_args_list))
+            banks = pool.key_buffer + pool.value_buffer
+            reference = [bank[first["b"]].clone() for bank in banks]
+            cache.release_many(["a", "b"])
+            self.assertTrue(cache.evict("b"))
+
+            project.reset_mock()
+            rebuilt = runtime.acquire_many(reqs, infer)
+            self.assertEqual(runtime.last_reconstruction_profile, dict(rank=32, k_workers=6*sms, v_workers=24*sms))
+            self.assertEqual(project.call_count, 2 * store.layer_num)
+            self.assertTrue(all(call.kwargs["uniform_rank"] and call.kwargs["tuning_rank"] == 32
+                                for call in project.call_args_list))
+            for bank, expected in zip(banks, reference):
+                torch.testing.assert_close(bank[rebuilt["b"]], expected, atol=1e-4, rtol=2e-3)
+            project.reset_mock()
+            previous = runtime.transfer_stats()
+            runtime.acquire_many(reqs, infer)
+            project.assert_not_called()
+            self.assertEqual(runtime.transfer_stats(), previous)
 
     @unittest.skipUnless(torch.cuda.is_available(), "CUDA required for layer-prefetched MiniKV")
     def test_v1cache_jenga_layer_order_and_partial_upload_retry(self):

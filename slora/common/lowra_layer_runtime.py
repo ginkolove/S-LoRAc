@@ -7,7 +7,7 @@ from slora.common.prefix_indices import PrefixIndexCache, PrefixIndexedFrame
 from slora.common.lowra_reconstruct import lowra_reconstruct_batched
 from slora.common.lowra_reconstruct_kv import lowra_reconstruct_kv_batched
 from slora.common.lowra_reconstruct_bounded import lowra_reconstruct_bounded
-from slora.common.lowra_key_rope import reconstruct_paged_k_rope, rotate_delta_k_add_base
+from slora.common.lowra_key_rope import reconstruct_paged_bounded, reconstruct_paged_k_rope, rotate_delta_k_add_base
 from slora.common.prefix_modes import (
     TOKEN_ROW_MINI_LAYOUTS, FULL_REPREFILL, LAYER_SERIAL, LAYER_SERIAL_BINGXING, normalize_prefix_mode,
 )
@@ -118,10 +118,33 @@ def cached_reconstruction_metadata(static, unique, infer_adapter, prefix_locs, c
     return metadata, (key, sources, versions, replace(metadata, prefix_locs=None)), False
 
 
+def paged_bounded_options(runtime, directories, worker_override, default_workers=None):
+    """Select and record the batch's paged kernel settings before submitting its layers."""
+    ranks = {runtime.static_store.lora_ranks[d] for d in directories}
+    rank = 32 if runtime.reconstruction_rank == 32 and ranks == {32} else 64
+    workers = worker_override or default_workers
+    if workers is None:
+        workers = 12 * torch.cuda.get_device_properties(runtime.mem_manager.device).multi_processor_count
+    if rank == 32 and worker_override is None:
+        k_workers, v_workers = workers // 2, workers * 2
+    else:
+        k_workers = v_workers = workers
+    runtime.last_reconstruction_workers = k_workers if k_workers == v_workers else None
+    runtime.last_reconstruction_profile = dict(rank=rank, k_workers=k_workers, v_workers=v_workers)
+    return dict(paged_workers=(k_workers, v_workers), uniform_mini_rank=len(ranks) == 1, paged_tuning_rank=rank)
+
+
 def reconstruct_prefix_layer(static, infer_adapter, metadata, layer_id, out_k, out_v, *,
                              staged_mini=None, prefetch_next=None, mini_slot_ids=None, first_row=0,
-                             prepare_v=None, fuse_paged_k_rope=False):
+                             prepare_v=None, fuse_paged_k_rope=False, paged_workers=None, uniform_mini_rank=False,
+                             paged_tuning_rank=64):
     key_rope = getattr(static, "key_rope_cos", None) is not None
+    if paged_workers is not None:
+        if mini_slot_ids is None or static.layout in TOKEN_ROW_MINI_LAYOUTS:
+            raise ValueError("bounded paged reconstruction requires compact MiniKV slots")
+        fuse_paged_k_rope = True
+        if isinstance(paged_workers, int):
+            paged_workers = (paged_workers, paged_workers)
     base_slot_ids = getattr(static, "base_slot_ids", None)
     b_buffer = infer_adapter.mem_manager.value_buffer[layer_id]
     if b_buffer.shape[1:] != (static.tp_k_head_num, static.head_dim):
@@ -142,7 +165,15 @@ def reconstruct_prefix_layer(static, infer_adapter, metadata, layer_id, out_k, o
     ):
         if prepare_v is not None and out is out_v:
             prepare_v(layer_id)
-        if fuse_paged_k_rope and key_rope and out is out_k:
+        if paged_workers is not None:
+            rotate = key_rope and out is out_k
+            workers = paged_workers[0] if out is out_k else paged_workers[1]
+            reconstruct_paged_bounded(base, mini, b_buffer, out, metadata, mini_slot_ids,
+                                      b_locs, workers, uniform_rank=uniform_mini_rank, tuning_rank=paged_tuning_rank,
+                                      cos=static.key_rope_cos if rotate else None,
+                                      sin=static.key_rope_sin if rotate else None,
+                                      first_row=first_row, base_slot_ids=base_slot_ids)
+        elif fuse_paged_k_rope and key_rope and out is out_k:
             reconstruct_paged_k_rope(base, mini, b_buffer, out, metadata, mini_slot_ids,
                                      static.key_rope_cos, static.key_rope_sin,
                                      first_row=first_row, base_slot_ids=base_slot_ids)
@@ -238,7 +269,7 @@ class LowRALayerRuntime:
         if reconstruction_kernel not in ("auto", "bounded"):
             raise ValueError("unknown reconstruction kernel: %s" % reconstruction_kernel)
         if reconstruction_kernel == "bounded":
-            if mode not in (LAYER_SERIAL, "layer_prefetch"):
+            if mode not in (LAYER_SERIAL, LAYER_SERIAL_BINGXING, "layer_prefetch"):
                 raise ValueError("bounded reconstruction requires a serial or prefetch layer mode")
             if prefetch_reconstruction not in ("auto", "bounded"):
                 raise ValueError("conflicting reconstruction kernel overrides")
@@ -300,6 +331,7 @@ class LowRALayerRuntime:
             if self.workspace_lora_limit is not None and len(unique) > self.workspace_lora_limit:
                 raise RuntimeError("unique LoRAs exceed the configured workspace limit")
             prefix_locs = self.mem_manager.alloc_layer_workspace(tokens).view(-1, prefix_len)
+        frame = None
         try:
             if self.mode != FULL_REPREFILL:
                 metadata = self._prepare_metadata(unique, infer_adapter, prefix_locs)
@@ -313,19 +345,22 @@ class LowRALayerRuntime:
                 else:
                     frame.prefetch_reconstruction = self.prefetch_reconstruction
                 if frame.prefetch_reconstruction == "bounded":
-                    if self.prefetch_workers is not None:
-                        frame.prefetch_workers = self.prefetch_workers
-                    else:
+                    workers = self.prefetch_workers
+                    if workers is None:
                         if self._default_prefetch_workers is None:
                             sms = torch.cuda.get_device_properties(device).multi_processor_count
                             self._default_prefetch_workers = 12 * sms
-                        frame.prefetch_workers = self._default_prefetch_workers
+                        workers = self._default_prefetch_workers
+                    frame.set_bounded_workers(workers)
             self.last_reconstruction_kernel = (frame.prefetch_reconstruction
                 if self.mode == "layer_prefetch" or self.reconstruction_kernel == "bounded" else self.serial_kernel)
             self.last_reconstruction_workers = (frame.prefetch_workers
                 if self.last_reconstruction_kernel == "bounded" else None)
         except Exception:
-            if self.mode != FULL_REPREFILL:
+            if frame is not None:
+                # A streaming frame may already have submitted its first cold upload.
+                frame.finish()
+            elif self.mode != FULL_REPREFILL:
                 self.mem_manager.free_layer_workspace()
             raise
         return frame
@@ -344,6 +379,9 @@ class LowRALayerFrame(PrefixIndexedFrame):
         self.metadata_recorded = False
         self.prefetch_reconstruction = "fused"
         self.prefetch_workers = 648
+
+    def set_bounded_workers(self, workers):
+        self.prefetch_workers = workers
 
     def prefix_index_table(self, layer_id):
         return self.prefix_locs

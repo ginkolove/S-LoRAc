@@ -5,9 +5,11 @@ from typing import NamedTuple
 import torch
 from torch.nn.utils.rnn import pad_sequence
 
-from slora.common.lowra_layer_runtime import LowRALayerFrame, LowRALayerRuntime, profile_interval, reconstruct_prefix_layer
+from slora.common.lowra_layer_runtime import (
+    LowRALayerFrame, LowRALayerRuntime, paged_bounded_options, profile_interval, reconstruct_prefix_layer,
+)
 from slora.common.mem_allocator import contiguous_slot_runs
-from slora.common.prefix_modes import LAYER_SERIAL_BINGXING
+from slora.common.prefix_modes import LAYER_SERIAL_BINGXING, resolve_reconstruction_options
 from slora.common.streamed_reconstruct import LayerPrefetchMixin, _WeightQueue, _pending_uploads, _prefill_blocks, _trace_io
 
 
@@ -22,14 +24,20 @@ class LayerSerialBingxingRuntime(LayerPrefetchMixin, LowRALayerRuntime):
     supported_modes = (LAYER_SERIAL_BINGXING,)
     serial_kernel = "paged_k_rope"
 
-    def __init__(self, store, pool, profiler=None, workspace_lora_limit=None):
-        super().__init__(store, pool, LAYER_SERIAL_BINGXING, profiler, workspace_lora_limit)
+    def __init__(self, store, pool, profiler=None, workspace_lora_limit=None, *,
+                 reconstruction_kernel=None, reconstruction_workers=None, reconstruction_rank=None):
+        kernel, self.reconstruction_rank = resolve_reconstruction_options(
+            LAYER_SERIAL_BINGXING, reconstruction_kernel, reconstruction_workers, reconstruction_rank)
+        super().__init__(store, pool, LAYER_SERIAL_BINGXING, profiler, workspace_lora_limit,
+                         reconstruction_kernel=kernel, reconstruction_workers=reconstruction_workers)
         self.copy_stream = torch.cuda.Stream(device=pool.device)
         self.reset_transfer_stats()
 
     def reset_transfer_stats(self):
         self._toggle_io_capture()
         self.mini_h2d_bytes = self.weight_h2d_bytes = self.cold_uploads = 0
+        self.last_reconstruction_kernel = self.last_reconstruction_workers = None
+        self.last_reconstruction_profile = None
 
     def transfer_stats(self):
         return dict(layer_serial_bingxing_mini_h2d_bytes=self.mini_h2d_bytes,
@@ -52,6 +60,8 @@ class LayerSerialBingxingFrame(LowRALayerFrame):
         super().__init__(runtime, infer_adapter, metadata, prefix_locs, len(unique), request_ids)
         pages = [infer_adapter.mini_pages[d] for d in unique]
         self.mini_slot_ids = pages[0].unsqueeze(0) if len(pages) == 1 else pad_sequence(pages, batch_first=True)
+        self.directories = unique
+        self.paged_options = {}
         self.uploads = _pending_uploads(unique, infer_adapter)
         self.fully_queued = False
         if self.uploads:
@@ -69,6 +79,11 @@ class LayerSerialBingxingFrame(LowRALayerFrame):
             except Exception:
                 compute.wait_stream(runtime.copy_stream)
                 raise
+
+    def set_bounded_workers(self, workers):
+        self.paged_options = paged_bounded_options(self.runtime, self.directories, self.runtime.prefetch_workers,
+                                                  default_workers=workers)
+        self.prefetch_workers = self.runtime.last_reconstruction_workers
 
     @_trace_io("mini")
     def _copy_mini(self, layer, side):
@@ -120,7 +135,8 @@ class LayerSerialBingxingFrame(LowRALayerFrame):
         with profile_interval(runtime.profiler, "reconstruct", layer_id):
             reconstruct_prefix_layer(runtime.static_store, self.infer_adapter, self.metadata, layer_id,
                                      *self.buffers(layer_id), mini_slot_ids=self.mini_slot_ids,
-                                     prepare_v=self._before_value if self.uploads else None, fuse_paged_k_rope=True)
+                                     prepare_v=self._before_value if self.uploads else None, fuse_paged_k_rope=True,
+                                     **self.paged_options)
         if self.uploads:
             with torch.cuda.stream(runtime.copy_stream):
                 if layer_id == 0:

@@ -290,6 +290,17 @@ Concurrent kernels may contend for resources; overlap does not guarantee speedup
 Use `--measure-saturation` alongside the fixed completion window, with identical
 trace settings, rather than treating a short completion burst as peak capacity.
 
+`layer_serial_bingxing` and the `v1cache-jenga2` full reconstruction layout default
+to the paged `bounded` kernel with rank-64 tuning and a limit of 12 workers per
+SM for each projection. In `v1cache-jenga2`, each cache miss builds the full
+prefix KV once. A cache hit or decode reads the completed KV. Select
+`--reconstruction-kernel auto` to reproduce the original paged reconstruction. For uniform rank-32
+batches, pass `--reconstruction-rank 32` (server option
+`--lowra-reconstruction-rank 32`) to select the rank-32 tiles and limits of
+6 workers per SM for K and 24 for V. Other batches use the rank-64 tuning.
+`--reconstruction-workers N` sets both limits to N. Each run records its
+applied profile in `runtime.reconstruction_configurations`.
+
 ### Matched-Kernel Decode-512 Comparison
 
 Use `--reconstruction-kernel bounded --reconstruction-workers 1296` for both

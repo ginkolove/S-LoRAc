@@ -58,7 +58,10 @@ from .api_models import (
 
 from slora.mprophet.measure import ModelProphet
 from slora.mprophet.lora_stats import LoRAProphet
-from slora.common.prefix_modes import PREFIX_MODES, FULL_REPREFILL, FULL_RECONSTRUCT, LAYER_SERIAL, LAYER_PREFETCH, LAYER_RETAINED, LAYER_ADAPTIVE, normalize_prefix_mode
+from slora.common.prefix_modes import (
+    PREFIX_MODES, FULL_REPREFILL, FULL_RECONSTRUCT, LAYER_ADAPTIVE, add_reconstruction_arguments,
+    normalize_prefix_mode, resolve_reconstruction_options,
+)
 from slora.common.space_plan_config import add_space_plan_arguments, space_plan_options
 
 
@@ -462,10 +465,7 @@ def main():
     add_full_reconstruct_layout_argument(parser)
     parser.add_argument("--lowra-workspace-loras", type=int, default=None,
                         help="Optional active unique-LoRA limit for layer modes; no memory is preallocated.")
-    parser.add_argument("--lowra-reconstruction-kernel", choices=("auto", "bounded"), default="auto",
-                        help="bounded: use the same optimized kernel in serial, prefetch and retained layer modes.")
-    parser.add_argument("--lowra-reconstruction-workers", type=int, default=None,
-                        help="Worker blocks for bounded reconstruction; default is 12 times device SM count.")
+    add_reconstruction_arguments(parser, server=True)
     parser.add_argument("--lowra-retain-top-k", type=int, default=None,
                         help="Retain only the top K active adapters by request count; omitted means all.")
     parser.add_argument("--lowra-pin-hot-adapters", type=int, default=0,
@@ -486,17 +486,16 @@ def main():
         parser.error("--reuse-next-reconstructed requires online, unpinned minikv-full_reconstruct")
     try:
         space_plan_options(args)
+        args.lowra_reconstruction_kernel, args.lowra_reconstruction_rank = resolve_reconstruction_options(
+            args.lowra_prefix_mode, args.lowra_reconstruction_kernel, args.lowra_reconstruction_workers,
+            args.lowra_reconstruction_rank, full_reconstruct_layout=args.full_reconstruct_layout)
     except ValueError as exc:
         parser.error(str(exc))
     if args.lowra_prefix_mode == LAYER_ADAPTIVE and (
             not args.enable_lowra or args.scheduler != "online" or args.tp != 1):
         parser.error("minikv-adaptive requires --enable-lowra --scheduler online --tp 1")
-    if args.lowra_reconstruction_kernel == "bounded" and (
-            not args.enable_lowra or args.lowra_prefix_mode not in (LAYER_SERIAL, LAYER_PREFETCH, LAYER_RETAINED, LAYER_ADAPTIVE)):
-        parser.error("bounded reconstruction requires enable-lowra and a layer mode")
-    if args.lowra_reconstruction_workers is not None and (
-            args.lowra_reconstruction_kernel != "bounded" or args.lowra_reconstruction_workers <= 0):
-        parser.error("lowra-reconstruction-workers requires bounded and a positive integer")
+    if args.lowra_reconstruction_kernel == "bounded" and not args.enable_lowra:
+        parser.error("bounded reconstruction requires --enable-lowra")
     if not 1024 <= args.internal_port_start <= 65530:
         parser.error("internal-port-start must be between 1024 and 65530")
     if args.lowra_runtime_stats_interval <= 0:

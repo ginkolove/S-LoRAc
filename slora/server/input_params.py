@@ -1,8 +1,8 @@
 from slora.common.prefix_modes import (
     ATTENTIONSTORE_MODES, B_FIRST_LAYOUTS, FULL_REPREFILL, FULL_RECONSTRUCT, FULL_RECONSTRUCT_LAYOUTS,
-    HOST_PREFIX_MODES, IMPRESS, LAYER_ADAPTIVE, LAYER_PREFETCH, LAYER_RETAINED, LAYER_SERIAL,
+    HOST_PREFIX_MODES, IMPRESS, LAYER_ADAPTIVE,
     LAYER_SERIAL_ATTENTIONSTORE, LAYER_SERIAL_BINGXING, STREAMED_RECONSTRUCT_LAYOUTS,
-    normalize_prefix_mode, prefix_storage_layout,
+    normalize_prefix_mode, prefix_storage_layout, resolve_reconstruction_options,
 )
 from slora.common.space_plan_config import SpacePlanConfig
 
@@ -71,7 +71,7 @@ class InputParams:
         cpu_prefix_token_id=10,
         reuse_next_reconstructed=False,
         cpu_fixed_hot_indices=(0, 1),
-        lowra_reconstruction_kernel="auto",
+        lowra_reconstruction_kernel=None,
         lowra_reconstruction_workers=None,
         schedule_interval=1,
         max_active_loras=None,
@@ -81,6 +81,7 @@ class InputParams:
         full_reconstruct_layout="resident",
         dummy_adapters=False,
         streamed_kv_b_first=False,
+        lowra_reconstruction_rank=None,
     ) -> None:
         self.max_req_total_len = max_req_total_len
         self.nccl_port = int(nccl_port)
@@ -158,16 +159,11 @@ class InputParams:
         self.impress_read_percent = impress_read_percent
         self.reuse_next_reconstructed = reuse_next_reconstructed
         self.cpu_fixed_hot_indices = cpu_fixed_hot_indices
-        if lowra_reconstruction_kernel not in ("auto", "bounded"):
-            raise ValueError("unknown LowRA reconstruction kernel")
-        if lowra_reconstruction_kernel == "bounded" and (
-                not enable_lowra or self.lowra_prefix_mode not in (LAYER_SERIAL, LAYER_PREFETCH, LAYER_RETAINED, LAYER_ADAPTIVE)):
-            raise ValueError("bounded reconstruction requires a LowRA layer mode")
-        if lowra_reconstruction_workers is not None and (
-                lowra_reconstruction_kernel != "bounded"
-                or not isinstance(lowra_reconstruction_workers, int) or lowra_reconstruction_workers <= 0):
-            raise ValueError("reconstruction workers require bounded and a positive integer")
-        self.lowra_reconstruction_kernel = lowra_reconstruction_kernel
+        self.lowra_reconstruction_kernel, self.lowra_reconstruction_rank = resolve_reconstruction_options(
+            self.lowra_prefix_mode, lowra_reconstruction_kernel, lowra_reconstruction_workers, lowra_reconstruction_rank,
+            full_reconstruct_layout=self.full_reconstruct_layout)
+        if self.lowra_reconstruction_kernel == "bounded" and not enable_lowra:
+            raise ValueError("bounded reconstruction requires LowRA")
         self.lowra_reconstruction_workers = lowra_reconstruction_workers
         self.lowra_layer_num = 1
         return

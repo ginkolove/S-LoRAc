@@ -1,4 +1,4 @@
-"""Build final prefix K with RoPE on the low-rank delta and an already-rotated BaseK."""
+"""Paged prefix reconstruction with optional RoPE on the low-rank K delta."""
 
 import torch
 import triton
@@ -40,49 +40,109 @@ def _rotate_add_base(BASE, OUT, LOCS, BASE_LOCS, COS, SIN, FIRST_ROW, PAGED_BASE
 
 
 @triton.jit
-def _reconstruct_paged_k_rope(BASE, MINI, B, OUT, LOCS, MINI_LOCS, B_LOCS, BASE_LOCS,
-                              RANK_LENS, SCALINGS, COS, SIN, FIRST_ROW, P: tl.constexpr,
-                              E: tl.constexpr, HALF_HEAD: tl.constexpr, MINI_PAGES: tl.constexpr,
-                              MAX_RANK: tl.constexpr, PAGED_BASE: tl.constexpr,
-                              BLOCK_P: tl.constexpr, BLOCK_PAIRS: tl.constexpr, BLOCK_R: tl.constexpr):
-    adapter = tl.program_id(0)
-    rows = FIRST_ROW + tl.program_id(1) * BLOCK_P + tl.arange(0, BLOCK_P)
-    pairs = tl.program_id(2) * BLOCK_PAIRS + tl.arange(0, BLOCK_PAIRS)
-    # Own both halves of each rotary pair, even when the tile spans multiple heads.
-    half_cols = pairs % HALF_HEAD
-    left_cols = (pairs // HALF_HEAD) * (2 * HALF_HEAD) + half_cols
-    right_cols = left_cols + HALF_HEAD
+def _packed_row_addresses(pages, rows, row_count: tl.constexpr, E: tl.constexpr, R: tl.constexpr):
+    # When R divides E, an entire row of Mini[P,R] or HF B[E,R] fits in one slot.
+    rows_per_slot = E // R
+    slots = tl.load(pages + rows // rows_per_slot, mask=rows < row_count, other=0)
+    return slots * E + (rows % rows_per_slot) * R
+
+
+@triton.jit
+def _paged_projection_tile(BASE, MINI, B, OUT, LOCS, MINI_LOCS, B_LOCS, BASE_LOCS,
+                           RANK_LENS, SCALINGS, COS, SIN, adapter, p_tile, n_tile, FIRST_ROW,
+                           P: tl.constexpr, E: tl.constexpr, HALF_HEAD: tl.constexpr,
+                           MINI_PAGES: tl.constexpr, MAX_RANK: tl.constexpr, PAGED_BASE: tl.constexpr,
+                           ROTATE: tl.constexpr, ALIGNED_RANK: tl.constexpr,
+                           BLOCK_P: tl.constexpr, BLOCK_N: tl.constexpr, BLOCK_R: tl.constexpr):
+    rows = FIRST_ROW + p_tile * BLOCK_P + tl.arange(0, BLOCK_P)
+    columns = n_tile * BLOCK_N + tl.arange(0, BLOCK_N)
+    if ROTATE:
+        # A program owns both halves of each RoPE pair.
+        half_cols = columns % HALF_HEAD
+        left_cols = (columns // HALF_HEAD) * (2 * HALF_HEAD) + half_cols
+        right_cols = left_cols + HALF_HEAD
+    else:
+        left_cols = columns
     rank_len = tl.load(RANK_LENS + adapter)
     scaling = tl.load(SCALINGS + adapter)
     mini_pages = MINI_LOCS + adapter * MINI_PAGES
     b_pages = B_LOCS + adapter * MAX_RANK
-    acc_left = tl.zeros((BLOCK_P, BLOCK_PAIRS), tl.float32)
-    acc_right = tl.zeros((BLOCK_P, BLOCK_PAIRS), tl.float32)
+    if ALIGNED_RANK:
+        mini_rows = _packed_row_addresses(mini_pages, rows, P, E, MAX_RANK)
+        b_rows = _packed_row_addresses(b_pages, left_cols, E, E, MAX_RANK)
+        if ROTATE:
+            b_right_rows = _packed_row_addresses(b_pages, right_cols, E, E, MAX_RANK)
+    acc_left = tl.zeros((BLOCK_P, BLOCK_N), tl.float32)
+    if ROTATE:
+        acc_right = tl.zeros((BLOCK_P, BLOCK_N), tl.float32)
     for start in range(0, MAX_RANK, BLOCK_R):
         ranks = start + tl.arange(0, BLOCK_R)
-        mini = _load_paged_mini(MINI, mini_pages, rows, ranks, rank_len, P, E)
-        b_left = _load_packed_b(B, b_pages, ranks, left_cols, rank_len, E)
-        b_right = _load_packed_b(B, b_pages, ranks, right_cols, rank_len, E)
+        if ALIGNED_RANK:
+            mini = tl.load(MINI + mini_rows[:, None] + ranks[None, :],
+                           mask=(rows[:, None] < P) & (ranks[None, :] < MAX_RANK), other=0.0)
+            b_left = tl.trans(tl.load(B + b_rows[:, None] + ranks[None, :],
+                                      mask=(left_cols[:, None] < E) & (ranks[None, :] < MAX_RANK), other=0.0))
+            if ROTATE:
+                b_right = tl.trans(tl.load(B + b_right_rows[:, None] + ranks[None, :],
+                                           mask=(right_cols[:, None] < E) & (ranks[None, :] < MAX_RANK), other=0.0))
+        else:
+            mini = _load_paged_mini(MINI, mini_pages, rows, ranks, rank_len, P, E)
+            b_left = _load_packed_b(B, b_pages, ranks, left_cols, rank_len, E)
+            if ROTATE:
+                b_right = _load_packed_b(B, b_pages, ranks, right_cols, rank_len, E)
         acc_left += tl.dot(mini, b_left)
-        acc_right += tl.dot(mini, b_right)
-
-    # Preserve the FP16 delta-K rounding of the split kernels, entirely in registers.
-    left = (acc_left * scaling).to(tl.float16).to(tl.float32)
-    right = (acc_right * scaling).to(tl.float16).to(tl.float32)
-    valid = (rows[:, None] < P) & (pairs[None, :] < E // 2)
-    angles = rows[:, None] * HALF_HEAD + half_cols[None, :]
-    c = tl.load(COS + angles, mask=valid, other=0.0).to(tl.float32)
-    s = tl.load(SIN + angles, mask=valid, other=0.0).to(tl.float32)
+        if ROTATE:
+            acc_right += tl.dot(mini, b_right)
+    valid = (rows[:, None] < P) & (left_cols[None, :] < E)
     base_rows = rows
     if PAGED_BASE:
         base_rows = tl.load(BASE_LOCS + rows, mask=rows < P, other=0)
     base_ptrs = BASE + base_rows[:, None] * E + left_cols[None, :]
     base_left = tl.load(base_ptrs, mask=valid, other=0.0).to(tl.float32)
-    base_right = tl.load(base_ptrs + HALF_HEAD, mask=valid, other=0.0).to(tl.float32)
     dest = tl.load(LOCS + adapter * P + rows, mask=rows < P, other=0)
     out_ptrs = OUT + dest[:, None] * E + left_cols[None, :]
-    tl.store(out_ptrs, base_left + (left * c - right * s), mask=valid)
-    tl.store(out_ptrs + HALF_HEAD, base_right + (left * s + right * c), mask=valid)
+    if ROTATE:
+        # Match split K's FP16 intermediate rounding before the FP32 rotary transform.
+        left = (acc_left * scaling).to(tl.float16).to(tl.float32)
+        right = (acc_right * scaling).to(tl.float16).to(tl.float32)
+        angles = rows[:, None] * HALF_HEAD + half_cols[None, :]
+        c = tl.load(COS + angles, mask=valid, other=0.0).to(tl.float32)
+        s = tl.load(SIN + angles, mask=valid, other=0.0).to(tl.float32)
+        base_right = tl.load(base_ptrs + HALF_HEAD, mask=valid, other=0.0).to(tl.float32)
+        tl.store(out_ptrs, base_left + (left * c - right * s), mask=valid)
+        tl.store(out_ptrs + HALF_HEAD, base_right + (left * s + right * c), mask=valid)
+    else:
+        tl.store(out_ptrs, base_left + acc_left * scaling, mask=valid)
+
+
+@triton.jit
+def _reconstruct_paged_k_rope(BASE, MINI, B, OUT, LOCS, MINI_LOCS, B_LOCS, BASE_LOCS,
+                              RANK_LENS, SCALINGS, COS, SIN, FIRST_ROW, P: tl.constexpr,
+                              E: tl.constexpr, HALF_HEAD: tl.constexpr, MINI_PAGES: tl.constexpr,
+                              MAX_RANK: tl.constexpr, PAGED_BASE: tl.constexpr,
+                              BLOCK_P: tl.constexpr, BLOCK_PAIRS: tl.constexpr, BLOCK_R: tl.constexpr):
+    _paged_projection_tile(BASE, MINI, B, OUT, LOCS, MINI_LOCS, B_LOCS, BASE_LOCS, RANK_LENS,
+                           SCALINGS, COS, SIN, tl.program_id(0), tl.program_id(1), tl.program_id(2),
+                           FIRST_ROW, P, E, HALF_HEAD, MINI_PAGES, MAX_RANK, PAGED_BASE, True, False,
+                           BLOCK_P, BLOCK_PAIRS, BLOCK_R)
+
+
+@triton.jit(do_not_specialize=["COUNT"])
+def _bounded_paged_projection(BASE, MINI, B, OUT, LOCS, MINI_LOCS, B_LOCS, BASE_LOCS,
+                              RANK_LENS, SCALINGS, COS, SIN, COUNT, FIRST_ROW, P: tl.constexpr,
+                              E: tl.constexpr, HALF_HEAD: tl.constexpr, MINI_PAGES: tl.constexpr,
+                              MAX_RANK: tl.constexpr, PAGED_BASE: tl.constexpr, ROTATE: tl.constexpr,
+                              ALIGNED_RANK: tl.constexpr, BLOCK_P: tl.constexpr, BLOCK_N: tl.constexpr,
+                              BLOCK_R: tl.constexpr):
+    n_tiles = tl.cdiv(E // 2 if ROTATE else E, BLOCK_N)
+    p_tiles = tl.cdiv(P - FIRST_ROW, BLOCK_P)
+    # Visit the same BaseKV rows across adapters while they can still be in L2.
+    for tile in range(tl.program_id(0), COUNT * p_tiles * n_tiles, tl.num_programs(0)):
+        row_adapter = tile // n_tiles
+        _paged_projection_tile(BASE, MINI, B, OUT, LOCS, MINI_LOCS, B_LOCS, BASE_LOCS, RANK_LENS,
+                               SCALINGS, COS, SIN, row_adapter % COUNT, row_adapter // COUNT,
+                               tile % n_tiles, FIRST_ROW, P, E, HALF_HEAD, MINI_PAGES, MAX_RANK,
+                               PAGED_BASE, ROTATE, ALIGNED_RANK, BLOCK_P, BLOCK_N, BLOCK_R)
 
 
 def _prefix_rope_shape(base, out, locations, cos, sin, base_slot_ids):
@@ -118,6 +178,39 @@ def reconstruct_paged_k_rope(base, mini, b_buffer, out, metadata, mini_slot_ids,
         MINI_PAGES=mini_slot_ids.stride(0), MAX_RANK=metadata.k_b_locs.shape[1],
         PAGED_BASE=base_slot_ids is not None, BLOCK_P=block_p, BLOCK_PAIRS=block_pairs,
         BLOCK_R=32, num_warps=8 if block_p == 128 else 4, num_stages=2)
+
+
+@torch.no_grad()
+def reconstruct_paged_bounded(base, mini, b_buffer, out, metadata, mini_slot_ids, b_locs, workers, *,
+                              uniform_rank, tuning_rank=64, cos=None, sin=None, first_row=0, base_slot_ids=None):
+    """One K or V launch with a capped grid, reading compact MiniKV and packed HF B pages."""
+    count, prefix = metadata.prefix_locs.shape
+    _, heads, dim = base.shape
+    width = heads * dim
+    max_rank = b_locs.shape[1]
+    rotate = cos is not None
+    if workers <= 0 or not 0 <= first_row <= prefix:
+        raise ValueError("invalid worker limit or starting row for bounded paged reconstruction")
+    if rotate:
+        _prefix_rope_shape(base, out, metadata.prefix_locs, cos, sin, base_slot_ids)
+    if not count or first_row == prefix:
+        return
+    if tuning_rank == 32:
+        # The fused K tile counts rotary pairs. V counts ordinary output columns.
+        block_p, block_n, block_r, warps = (128, 64, 16, 4) if rotate else (64, 256, 32, 8)
+    else:
+        block_p, block_n, warps = (64 if rotate else 128), 64, 4
+        block_r = min(64, max(16, triton.next_power_of_2(max_rank)))
+    columns = width // 2 if rotate else width
+    tiles = count * triton.cdiv(prefix - first_row, block_p) * triton.cdiv(columns, block_n)
+    _bounded_paged_projection[(min(workers, tiles),)](
+        base, mini, b_buffer, out, metadata.prefix_locs, mini_slot_ids, b_locs,
+        metadata.prefix_locs if base_slot_ids is None else base_slot_ids,
+        metadata.rank_lens, metadata.scalings, cos if rotate else base, sin if rotate else base,
+        count, first_row, P=prefix, E=width, HALF_HEAD=dim // 2, MINI_PAGES=mini_slot_ids.stride(0),
+        MAX_RANK=max_rank, PAGED_BASE=base_slot_ids is not None, ROTATE=rotate,
+        ALIGNED_RANK=uniform_rank and width % max_rank == 0,
+        BLOCK_P=block_p, BLOCK_N=block_n, BLOCK_R=block_r, num_warps=warps, num_stages=1)
 
 
 @torch.no_grad()

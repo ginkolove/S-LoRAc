@@ -15,7 +15,9 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 from benchmarks.lowra_saturation_exp import RequestResult, decode_sse, summarize, trace_for, request_payload
 from benchmarks.lowra_saturation_exp import MeanTPOT, output_window_metrics, send_request, suite_summary
-from slora.common.prefix_modes import FULL_REPREFILL, FULL_RECONSTRUCT, LAYER_SERIAL, normalize_prefix_mode
+from slora.common.prefix_modes import (
+    FULL_REPREFILL, FULL_RECONSTRUCT, LAYER_SERIAL, LAYER_SERIAL_BINGXING, V1CACHE_JENGA2, normalize_prefix_mode,
+)
 
 
 class SaturationTests(unittest.TestCase):
@@ -115,11 +117,43 @@ class SaturationTests(unittest.TestCase):
         from benchmarks.lowra_saturation_exp import parse_args
 
         for mode, extra in ((FULL_REPREFILL, ["--reconstruction-kernel", "bounded"]),
+                            (FULL_RECONSTRUCT, ["--reconstruction-kernel", "bounded"]),
+                            (FULL_RECONSTRUCT, ["--full-reconstruct-layout", "v1cache-jenga1", "--reconstruction-rank", "32"]),
+                            (FULL_RECONSTRUCT, ["--full-reconstruct-layout", V1CACHE_JENGA2,
+                                                "--reconstruction-kernel", "auto", "--reconstruction-rank", "32"]),
                             (LAYER_SERIAL, ["--reconstruction-workers", "1296"]),
-                            (LAYER_SERIAL, ["--reconstruction-kernel", "bounded", "--reconstruction-workers", "0"])):
+                            (LAYER_SERIAL, ["--reconstruction-kernel", "bounded", "--reconstruction-workers", "0"]),
+                            (LAYER_SERIAL, ["--reconstruction-rank", "32"]),
+                            (LAYER_SERIAL_BINGXING, ["--reconstruction-kernel", "auto", "--reconstruction-rank", "32"])):
             with patch("sys.argv", ["benchmark", "--mode", mode, "--output-dir", "/tmp/unused"] + extra), \
                     self.assertRaises(SystemExit):
                 parse_args()
+
+    def test_paged_modes_forward_only_explicit_rank32_tuning(self):
+        from benchmarks.lowra_saturation_exp import parse_args, server_command, reconstruction_configurations
+
+        for mode_args in (["--mode", LAYER_SERIAL_BINGXING],
+                          ["--mode", FULL_RECONSTRUCT, "--full-reconstruct-layout", V1CACHE_JENGA2]):
+            for extra, kernel, rank in (([], "bounded", 64), (["--reconstruction-rank", "32"], "bounded", 32),
+                                        (["--reconstruction-kernel", "auto"], "auto", None)):
+                with patch("sys.argv", ["bench", *mode_args, "--output-dir", "/tmp/unused",
+                                        "--adapter-base", "dummy-lora-13b-rank-32", *extra]):
+                    args = parse_args()
+                command = server_command(args, Path("/tmp/stats.jsonl"))
+                self.assertEqual(command[command.index("--lowra-reconstruction-kernel") + 1], kernel)
+                if rank is None:
+                    self.assertNotIn("--lowra-reconstruction-rank", command)
+                else:
+                    self.assertEqual(command[command.index("--lowra-reconstruction-rank") + 1], str(rank))
+        old = dict(reconstruction_kernel="bounded", reconstruction_workers=1296)
+        mixed = dict(old, reconstruction_profile=dict(rank=64, k_workers=1296, v_workers=1296))
+        tuned = dict(reconstruction_kernel="bounded", reconstruction_workers=None,
+                     reconstruction_profile=dict(rank=32, k_workers=648, v_workers=2592))
+        self.assertEqual(reconstruction_configurations([dict(per_rank=[mixed, tuned, old, tuned])]), [
+            dict(kernel="bounded", workers=1296),
+            dict(kernel="bounded", workers=None, rank=32, k_workers=648, v_workers=2592),
+            dict(kernel="bounded", workers=1296, rank=64, k_workers=1296, v_workers=1296),
+        ])
 
     def test_prefetch_top1_pair_uses_bounded_for_both_modes_and_the_same_trace(self):
         from benchmarks.run_decode_saturation import parse_args as pair_args, build_commands
@@ -239,6 +273,12 @@ class SaturationTests(unittest.TestCase):
         self.assertEqual(full.nccl_port, 28765)
         self.assertEqual(serial.nccl_port, 28766)
         kwargs["enable_lowra"] = True
+        for mode, layout in ((LAYER_SERIAL_BINGXING, "resident"), (FULL_RECONSTRUCT, V1CACHE_JENGA2)):
+            for profile in (None, 32):
+                params = pickle.loads(pickle.dumps(InputParams(**kwargs, lowra_prefix_mode=mode,
+                    full_reconstruct_layout=layout, lowra_reconstruction_rank=profile)))
+                self.assertEqual((params.lowra_reconstruction_kernel, params.lowra_reconstruction_rank),
+                                 ("bounded", profile or 64))
         for mode in (LAYER_SERIAL, "layer_prefetch", "minikv-layer_retained"):
             params = pickle.loads(pickle.dumps(InputParams(**kwargs, lowra_prefix_mode=mode,
                 lowra_reconstruction_kernel="bounded", lowra_reconstruction_workers=1296)))

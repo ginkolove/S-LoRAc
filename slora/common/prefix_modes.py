@@ -16,6 +16,7 @@ LAYER_SERIAL_ATTENTIONSTORE = "layer_serial_attentionstore"
 LAYER_RETAINED = "minikv-layer_retained"
 LAYER_PREFETCH = "layer_prefetch"
 LAYER_ADAPTIVE = "minikv-adaptive"
+BOUNDED_RECONSTRUCT_MODES = (LAYER_SERIAL, LAYER_SERIAL_BINGXING, LAYER_PREFETCH, LAYER_RETAINED, LAYER_ADAPTIVE)
 
 PREFILL_BUILD_MODES = (FULL_REPREFILL, ACTIVE_REPREFILL)
 # Full-size GPU entries produced without a static MiniKV region.
@@ -40,6 +41,38 @@ def normalize_prefix_mode(mode):
         return _ALIASES[mode]
     except KeyError:
         raise ValueError("unknown prefix mode: %s" % mode) from None
+
+
+def add_reconstruction_arguments(parser, *, server=False):
+    prefix = "--lowra-reconstruction-" if server else "--reconstruction-"
+    parser.add_argument(prefix + "kernel", choices=("auto", "bounded"),
+                        help="Defaults to bounded for layer_serial_bingxing and full reconstruction with "
+                             "v1cache-jenga2. Explicit auto selects their original paged kernels.")
+    parser.add_argument(prefix + "rank", type=int, choices=(32, 64),
+                        help="Paged bounded tuning profile (default 64). Select 32 for uniform rank-32 batches.")
+    parser.add_argument(prefix + "workers", type=int,
+                        help="Override both bounded worker limits. Defaults to 12 per SM, "
+                             "or 6 for K and 24 for V in the paged rank-32 profile.")
+
+
+def resolve_reconstruction_options(mode, kernel=None, workers=None, rank=None, *, full_reconstruct_layout="resident"):
+    paged = mode == LAYER_SERIAL_BINGXING or (mode == FULL_RECONSTRUCT and full_reconstruct_layout == V1CACHE_JENGA2)
+    if kernel is None:
+        kernel = "bounded" if paged else "auto"
+    if kernel not in ("auto", "bounded"):
+        raise ValueError("unknown LowRA reconstruction kernel")
+    if kernel == "bounded" and not paged and mode not in BOUNDED_RECONSTRUCT_MODES:
+        raise ValueError("bounded reconstruction requires a supported layer mode or the v1cache-jenga2 layout")
+    if workers is not None and (kernel != "bounded" or not isinstance(workers, int) or workers <= 0):
+        raise ValueError("reconstruction-workers requires bounded and a positive integer")
+    if paged and kernel == "bounded":
+        if rank is None:
+            rank = 64
+        if rank not in (32, 64):
+            raise ValueError("paged reconstruction-rank must be 32 or 64")
+    elif rank is not None:
+        raise ValueError("reconstruction-rank requires bounded reconstruction in layer_serial_bingxing or v1cache-jenga2")
+    return kernel, rank
 
 
 def layer_workspace_banks(mode, layer_count):

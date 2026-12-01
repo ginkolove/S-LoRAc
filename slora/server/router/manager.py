@@ -933,6 +933,7 @@ def start_router_process(args, router_port, detokenization_port, model_rpc_ports
                                streamed_kv_b_first=getattr(args, "streamed_kv_b_first", False),
                                lowra_reconstruction_kernel=args.lowra_reconstruction_kernel,
                                lowra_reconstruction_workers=args.lowra_reconstruction_workers,
+                               lowra_reconstruction_rank=getattr(args, "lowra_reconstruction_rank", None),
                                lowra_workspace_loras=args.lowra_workspace_loras,
                                lowra_retain_layers=args.lowra_retain_layers,
                                lowra_retain_top_k=args.lowra_retain_top_k,

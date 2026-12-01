@@ -6,7 +6,7 @@ from slora.common.full_reprefill import FullPrefixKVCache, FullReprefillRuntime
 from slora.common.prefix_modes import (
     B_FIRST_LAYOUTS, CPU_FULL_UPLOAD_LAYOUTS, CPU_ZERO, FULL_RECONSTRUCT, PINGPONG_LAYOUTS,
     STREAMED_RECONSTRUCT_LAYOUTS, TOPPINGS, TOPPINGS_JENGA, TOPPINGS_LAYOUTS, TOPPINGS_ONE,
-    V1CACHE_JENGA, V1CACHE_JENGA1, V1CACHE_JENGA2, V1CACHE_JENGA_LAYOUTS,
+    V1CACHE_JENGA, V1CACHE_JENGA1, V1CACHE_JENGA2, V1CACHE_JENGA_LAYOUTS, resolve_reconstruction_options,
 )
 from slora.common.lowra_layer_runtime import (
     prepare_reconstruction_metadata, profile_interval, reconstruct_prefix_layer,
@@ -41,10 +41,16 @@ def create_prefix_store(layout, prefix_len, ranks, pool, staging_rank=None):
     return LowRAStaticPrefixStore(*args, **options)
 
 
-def create_full_reconstruct_runtime(layout, store, pool, cache, profiler=None, kv_b_first=False):
+def create_full_reconstruct_runtime(layout, store, pool, cache, profiler=None, kv_b_first=False, *,
+                                    reconstruction_kernel=None, reconstruction_workers=None, reconstruction_rank=None):
     if layout in V1CACHE_JENGA_LAYOUTS:
         from slora.common.cpu_baseline import V1cacheJengaFullReconstructRuntime
-        return V1cacheJengaFullReconstructRuntime(store, pool, cache, profiler)
+        return V1cacheJengaFullReconstructRuntime(store, pool, cache, profiler,
+                                                  reconstruction_kernel=reconstruction_kernel,
+                                                  reconstruction_workers=reconstruction_workers,
+                                                  reconstruction_rank=reconstruction_rank)
+    resolve_reconstruction_options(FULL_RECONSTRUCT, reconstruction_kernel, reconstruction_workers,
+                                   reconstruction_rank, full_reconstruct_layout=layout)
     if layout in TOPPINGS_LAYOUTS:
         from slora.common.toppings import ToppingsFullReconstructRuntime
         return ToppingsFullReconstructRuntime(store, pool, cache, profiler)

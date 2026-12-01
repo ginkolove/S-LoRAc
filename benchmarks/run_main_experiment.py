@@ -24,6 +24,7 @@ from benchmarks.lmsys_maf_trace import load_trace, validate_run
 
 TRACE_ROOT = ROOT / "benchmarks/results/main_maf_top128_traces"
 QUEUES = {0: ("7b", "13b"), 1: ("30b",)}
+OREO_7B13B_QUEUES = {0: ("7b",), 1: ("13b",)}
 # Each row specifies prefix tokens, offered requests/second and sending seconds.
 POINTS = {
     "7b": ((3000, 3, 70), (5000, 3, 70), (7000, 3, 50), (10000, 3, 50), (12000, 3, 50), (15000, 3, 50)),
@@ -201,7 +202,8 @@ async def run_queue(args, gpu):
                    SLORA_BENCHMARK_GPU_RELEASE_TIMEOUT=str(args.gpu_release_timeout),
                    SLORA_BENCHMARK_GPU_IDLE_MAX_MIB=str(args.gpu_idle_max_mib))
     rows = []
-    for model in QUEUES[gpu]:
+    queues = OREO_7B13B_QUEUES if args.oreo_7b13b else QUEUES
+    for model in queues[gpu]:
         pool = pool_tokens(model)
         for prefix, rate, duration in POINTS[model]:
             trace = await prepare_trace(args, model, prefix, rate, duration, env)
@@ -209,6 +211,10 @@ async def run_queue(args, gpu):
             if args.prepare_only:
                 continue
             for name, options in methods(model, prefix, args.cpu_prefix_pool_gb):
+                if args.oreo_7b13b:
+                    if not name.startswith("oreo-"):
+                        continue
+                    options = [*options, "--reconstruction-kernel", "bounded", "--reconstruction-rank", "64"]
                 dest = args.output_dir / model / f"p{prefix}" / name
                 command = replay_command(args, gpu, model, prefix, rate, duration, pool, trace, name, options)
                 if args.dry_run:
@@ -250,6 +256,9 @@ if __name__ == "__main__":
         "a separate interpreter with pyarrow and transformers."))
     parser.add_argument("--output-dir", type=Path, required=True)
     parser.add_argument("--gpu", type=int, choices=tuple(QUEUES), help="Run only this GPU's queue.")
+    parser.add_argument("--oreo-7b13b", action="store_true",
+                        help="Run rank-64 bounded Oreo only: 7B on GPU 0 and 13B on GPU 1, "
+                             "including the 13B 12K layer-serial comparison.")
     parser.add_argument("--trace-dir", type=Path, default=TRACE_ROOT)
     parser.add_argument("--data-root", type=Path, default=Path("/data/hub"))
     parser.add_argument("--cpu-prefix-pool-gb", type=int,

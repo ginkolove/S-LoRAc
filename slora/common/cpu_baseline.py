@@ -8,13 +8,13 @@ from torch.nn.utils.rnn import pad_sequence
 
 from slora.common.full_reconstruct import FullReconstructRuntime
 from slora.common.lowra_layer_runtime import (
-    prepare_reconstruction_metadata, profile_interval, reconstruct_prefix_layer,
+    paged_bounded_options, prepare_reconstruction_metadata, profile_interval, reconstruct_prefix_layer,
 )
 from slora.common.lowra_static import LowRAStaticPrefixStore
 from slora.common.mem_allocator import contiguous_slot_runs
 from slora.common.prefix_modes import (
-    CPU_BASELINE, CPU_ZERO, DYNAMIC_BASE_LAYOUTS, TOKEN_ROW_MINI_LAYOUTS,
-    V1CACHE_JENGA, V1CACHE_JENGA1, V1CACHE_JENGA2, mini_kv_slots,
+    CPU_BASELINE, CPU_ZERO, DYNAMIC_BASE_LAYOUTS, FULL_RECONSTRUCT, TOKEN_ROW_MINI_LAYOUTS,
+    V1CACHE_JENGA, V1CACHE_JENGA1, V1CACHE_JENGA2, mini_kv_slots, resolve_reconstruction_options,
 )
 from slora.common.streamed_reconstruct import (
     LayerPrefetchMixin, _WeightQueue, _pending_uploads, _prefill_blocks, _trace_io, upload_full_weights,
@@ -184,13 +184,19 @@ class CpuBaselineFullReconstructRuntime(FullReconstructRuntime):
 
 
 class V1cacheJengaFullReconstructRuntime(LayerPrefetchMixin, CpuBaselineFullReconstructRuntime):
-    def __init__(self, static_store, mem_manager, cache, profiler=None):
+    def __init__(self, static_store, mem_manager, cache, profiler=None, *,
+                 reconstruction_kernel=None, reconstruction_workers=None, reconstruction_rank=None):
+        self.reconstruction_kernel, self.reconstruction_rank = resolve_reconstruction_options(
+            FULL_RECONSTRUCT, reconstruction_kernel, reconstruction_workers, reconstruction_rank,
+            full_reconstruct_layout=static_store.layout)
+        self.reconstruction_workers = reconstruction_workers
         super().__init__(static_store, mem_manager, cache, profiler)
         self.copy_stream = torch.cuda.Stream(device=static_store.base_k[0].device)
 
     def reset_transfer_stats(self):
         self._toggle_io_capture()
         super().reset_transfer_stats()
+        self.last_reconstruction_kernel = self.last_reconstruction_workers = self.last_reconstruction_profile = None
 
     @_trace_io("build")
     def _upload_and_reconstruct(self, directories, misses, pages, infer_adapter, metadata, mini_slot_ids):
@@ -225,6 +231,12 @@ class V1cacheJengaFullReconstructRuntime(LayerPrefetchMixin, CpuBaselineFullReco
         first_b = _trace_io("layer0_b")(self._copy_required_b)
         next_b = _trace_io("next_b")(self._copy_required_b)
         split_kv = store.layout == V1CACHE_JENGA2
+        paged_options = {}
+        if self.reconstruction_kernel == "bounded":
+            paged_options = paged_bounded_options(self, misses, self.reconstruction_workers)
+            self.last_reconstruction_kernel = "bounded"
+        elif split_kv:
+            self.last_reconstruction_kernel = "paged_k_rope"
         key_ready = torch.cuda.Event()
         value_ready = torch.cuda.Event() if split_kv else None
 
@@ -251,7 +263,8 @@ class V1cacheJengaFullReconstructRuntime(LayerPrefetchMixin, CpuBaselineFullReco
             with profile_interval(self.profiler, "reconstruct", layer):
                 reconstruct_prefix_layer(store, infer_adapter, metadata, layer,
                                          pool.key_buffer[layer], pool.value_buffer[layer], mini_slot_ids=mini_slot_ids,
-                                         prepare_v=prepare_v if split_kv else None, fuse_paged_k_rope=split_kv)
+                                         prepare_v=prepare_v if split_kv else None, fuse_paged_k_rope=split_kv,
+                                         **paged_options)
 
         with torch.cuda.stream(self.copy_stream):
             blocks = _prefill_blocks(pool, store.layer_num, uploads, set(misses))
