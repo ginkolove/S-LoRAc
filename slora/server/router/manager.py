@@ -22,6 +22,7 @@ from .stats import Stats
 from slora.server.input_params import InputParams
 from slora.models.peft.lora_adapter import get_lora_config
 from slora.common.lowra_static import LowRAStaticPrefixStore
+from slora.common.streamed_reconstruct import streamed_layout_budget
 from slora.utils.model_utils import get_model_config
 from slora.server.router.profiler import AlphaModel, BetaModel
 from slora.server.router.abort_req_queue import AbortReqQueue
@@ -37,9 +38,15 @@ from slora.common.space_plan_config import space_plan_options
 from slora.common.full_reprefill import FULL_REPREFILL_MODES, FULL_PREFIX_CACHE_MODES
 from slora.common.prefix_modes import ACTIVE_REPREFILL, CPU_MODES, CPU_FIXED_R64, CPU_PIN_COUNTS, FULL_REPREFILL, FULL_RECONSTRUCT, LAYER_RETAINED, LAYER_ADAPTIVE, normalize_prefix_mode
 from slora.common.service_cycles import ServiceCycleRecorder
+from slora.common.prefix_modes import (
+    CPU_FULL_UPLOAD_LAYOUTS, DYNAMIC_BASE_LAYOUTS, PINGPONG_LAYOUTS, POOLED_MINI_LAYOUTS, STREAMED_RECONSTRUCT_LAYOUTS,
+    TOPPINGS_JENGA, TOPPINGS_LAYOUTS, V1CACHE_JENGA, V1CACHE_JENGA1, V1CACHE_JENGA2,
+    LAYER_SERIAL_BINGXING, LAYER_SERIAL_ATTENTIONSTORE, prefix_storage_layout,
+)
 
 
 def get_scheduler(input_params, adapter_dirs):
+    mini_slot_width = getattr(input_params, "mini_slot_width", None)
     if getattr(input_params, "scheduler", "slora") == "online":
         adaptive = input_params.lowra_prefix_mode == LAYER_ADAPTIVE
         queue_class = AdaptiveReqQueue if adaptive else OnlineReqQueue
@@ -53,20 +60,23 @@ def get_scheduler(input_params, adapter_dirs):
             retain_top_k=input_params.lowra_retain_top_k,
             pinned_lora_dirs=adapter_dirs[:input_params.lowra_pin_hot_adapters],
             max_active_loras=input_params.max_active_loras,
-            workspace_lora_limit=input_params.lowra_workspace_loras, **extra)
+            workspace_lora_limit=input_params.lowra_workspace_loras, mini_slot_width=mini_slot_width,
+            full_reconstruct_layout=getattr(input_params, "full_reconstruct_layout", "resident"), **extra)
     if input_params.enable_lowra:
         prefix_mode = normalize_prefix_mode(input_params.lowra_prefix_mode)
         if prefix_mode in FULL_PREFIX_CACHE_MODES:
             return FullReprefillReqQueue(input_params.max_total_token_num,
                                         input_params.batch_max_tokens, input_params.running_max_req_size,
-                                        input_params.lowra_shared_prefix_len)
+                                        input_params.lowra_shared_prefix_len, mini_slot_width=mini_slot_width,
+                                        full_reconstruct_layout=getattr(input_params, "full_reconstruct_layout", "resident"))
         return LowRAFIFOReqQueue(input_params.max_total_token_num,
                                 input_params.batch_max_tokens, input_params.running_max_req_size,
                                 input_params.lowra_shared_prefix_len, prefix_mode,
                                 input_params.lowra_layer_num, input_params.lowra_workspace_loras,
                                 getattr(input_params, "lowra_retain_layers", 0),
                                 getattr(input_params, "lowra_retain_top_k", None),
-                                adapter_dirs[:getattr(input_params, "lowra_pin_hot_adapters", 0)])
+                                adapter_dirs[:getattr(input_params, "lowra_pin_hot_adapters", 0)],
+                                mini_slot_width=mini_slot_width)
     if input_params.scheduler == "vtc_fair":
         return VTCReqQueue(input_params.max_total_token_num, input_params.batch_max_tokens,
                            input_params.running_max_req_size, adapter_dirs, input_params.fair_weights)
@@ -107,6 +117,8 @@ class RouterManager:
             raise ValueError("online scheduling currently requires the FP16 Unified Paging path")
         self.input_params.lowra_prefix_mode = normalize_prefix_mode(
             getattr(input_params, "lowra_prefix_mode", FULL_REPREFILL))
+        self.prefix_storage_layout = prefix_storage_layout(
+            input_params.lowra_prefix_mode, getattr(input_params, "full_reconstruct_layout", "resident"))
         retain_layers = getattr(input_params, "lowra_retain_layers", 0)
         retain_top_k = getattr(input_params, "lowra_retain_top_k", None)
         pin_count = getattr(input_params, "lowra_pin_hot_adapters", 0)
@@ -141,7 +153,7 @@ class RouterManager:
         # get adapter rank
         self.lora_ranks = {}
         for lora_dir in adapter_dirs:
-            config, _ = get_lora_config(lora_dir, input_params.dummy)
+            config, _ = get_lora_config(lora_dir, getattr(input_params, "dummy_adapters", input_params.dummy))
             self.lora_ranks[lora_dir] = config["r"]
         self.lora_ranks[None] = 0
         if input_params.lowra_prefix_mode == CPU_FIXED_R64:
@@ -155,22 +167,34 @@ class RouterManager:
             self.input_params.lowra_layer_num = int(model_cfg["num_hidden_layers"])
             if retain_layers > self.input_params.lowra_layer_num:
                 raise ValueError("--lowra-retain-layers exceeds the model layer count")
-            static_tokens = LowRAStaticPrefixStore.token_equivalent_static_size_from_config(
-                self.input_params.lowra_shared_prefix_len,
-                [self.lora_ranks[lora_dir] for lora_dir in adapter_dirs],
-                model_cfg,
-                world_size,
-            )
-            self.input_params.lowra_static_token_num = static_tokens
-            self.input_params.max_total_token_num -= static_tokens
+            ranks = [self.lora_ranks[lora_dir] for lora_dir in adapter_dirs]
+            layout = self.prefix_storage_layout
+            if input_params.lowra_prefix_mode == LAYER_SERIAL_ATTENTIONSTORE:
+                source_tokens = 0
+            elif layout in POOLED_MINI_LAYOUTS:
+                source_tokens = input_params.lowra_shared_prefix_len
+                input_params.mini_slot_width = int(model_cfg["hidden_size"]) // world_size
+            elif layout in STREAMED_RECONSTRUCT_LAYOUTS:
+                input_params.streamed_staging_rank, source_tokens = streamed_layout_budget(
+                    input_params.lowra_shared_prefix_len, ranks, model_cfg, input_params.max_total_token_num,
+                    pingpong=input_params.full_reconstruct_layout in PINGPONG_LAYOUTS)
+            else:
+                source_tokens = LowRAStaticPrefixStore.token_equivalent_static_size_from_config(
+                    input_params.lowra_shared_prefix_len, ranks, model_cfg, world_size)
+            # Dynamically allocated BaseKV owns ordinary slots for the lifetime of the model.
+            self.input_params.lowra_static_token_num = 0 if layout in DYNAMIC_BASE_LAYOUTS else source_tokens
+            self.input_params.max_total_token_num -= source_tokens
+            region = "LowRA static region"
+            if layout in POOLED_MINI_LAYOUTS:
+                region = "Shared BaseKV in the dynamic pool" if layout in DYNAMIC_BASE_LAYOUTS else "BaseKV pinned in Unified Paging"
             if self.input_params.max_total_token_num <= 0:
                 raise ValueError(
-                    f"LowRA static region consumes {static_tokens} token-equivalent entries, "
-                    "leaving no dynamic Unified Paging budget"
+                    f"{region} consumes {source_tokens} token-equivalent entries, "
+                    "leaving no Unified Paging slots for requests"
                 )
             print(
-                f"LowRA static region: {static_tokens} token-equivalent entries, "
-                f"dynamic Unified Paging budget: {self.input_params.max_total_token_num}"
+                f"{region}: {source_tokens} token-equivalent entries, "
+                f"Unified Paging slots available for requests: {self.input_params.max_total_token_num}"
             )
         else:
             self.input_params.lowra_static_token_num = 0
@@ -187,6 +211,29 @@ class RouterManager:
             if self.input_params.lowra_prefix_mode in FULL_REPREFILL_MODES:
                 print("Full-reprefill: no static region; full prefixes, adapters and request KV "
                       "share the original Unified Paging pool")
+            elif getattr(input_params, "full_reconstruct_layout", "resident") in TOPPINGS_LAYOUTS:
+                mini = ("packed temporary MiniKV slots" if input_params.full_reconstruct_layout == TOPPINGS_JENGA
+                        else "one temporary slot per MiniKV token")
+                print(f"{input_params.full_reconstruct_layout}: mirrored CPU/GPU BaseKV, {mini}, "
+                      "CPU prefix reconstruction during full input upload, GPU finishes the remaining rows")
+            elif getattr(input_params, "full_reconstruct_layout", "resident") == V1CACHE_JENGA:
+                print("v1cache-jenga: BaseKV pinned in Unified Paging, per-layer MiniKV and K/V B "
+                      "prefetch into the pool, compact MiniKV slots released after reconstruction")
+            elif getattr(input_params, "full_reconstruct_layout", "resident") == V1CACHE_JENGA1:
+                print("v1cache-jenga1: pooled BaseKV and temporary packed MiniKV; "
+                      "upload each layer's MiniKV and K/V B in order, then the remaining LoRA weights")
+            elif getattr(input_params, "full_reconstruct_layout", "resident") == V1CACHE_JENGA2:
+                print("v1cache-jenga2: pooled BaseKV and temporary packed MiniKV; "
+                      "upload MiniK/B_K, launch fused K reconstruction and RoPE while uploading MiniV/B_V, then launch V; "
+                      "send remaining LoRA weights after all layers' inputs")
+            elif getattr(input_params, "full_reconstruct_layout", "resident") in CPU_FULL_UPLOAD_LAYOUTS:
+                print(f"{input_params.full_reconstruct_layout}: BaseKV pinned in Unified Paging, all-layer host MiniKV and "
+                      "cold LoRA weights uploaded into the pool before full reconstruction")
+            elif getattr(input_params, "full_reconstruct_layout", "resident") in PINGPONG_LAYOUTS:
+                print("minikv-full_reconstruct: GPU BaseKV and alternating all-adapter MiniKV banks, "
+                      "layer 0 restored after reuse")
+            elif getattr(input_params, "full_reconstruct_layout", "resident") in STREAMED_RECONSTRUCT_LAYOUTS:
+                print("minikv-full_reconstruct: streamed host MiniKV and adapter weights, GPU BaseKV and first MiniKV layer")
             elif self.input_params.lowra_prefix_mode == FULL_RECONSTRUCT:
                 print("minikv-full_reconstruct: static BaseKV/MiniKV; complete prefix cache, adapters "
                       "and request KV share Unified Paging; no single-layer workspace")
@@ -200,8 +247,14 @@ class RouterManager:
                 requested_limit = self.input_params.lowra_workspace_loras
                 if requested_limit is not None and requested_limit <= 0:
                     raise ValueError("workspace LoRA limit must be positive")
-                print("LowRA single-layer prefix workspace: allocated on demand from Unified Paging; "
-                      "no startup reservation")
+                if input_params.lowra_prefix_mode == LAYER_SERIAL_ATTENTIONSTORE:
+                    print("layer_serial_attentionstore: stream host prefix KV through two pooled layer buffers")
+                else:
+                    print("LowRA single-layer prefix workspace: allocated on demand from Unified Paging; "
+                          "no startup reservation")
+                if input_params.lowra_prefix_mode == LAYER_SERIAL_BINGXING:
+                    print("layer_serial_bingxing: keep packed MiniKV with active LoRA weights, "
+                          "stream K, V, QKV and O weights at their layer deadlines")
             if pin_count:
                 print("Pinned hot prefix adapters (lazy build, protected until reset): %s" % adapter_dirs[:pin_count])
 
@@ -253,7 +306,9 @@ class RouterManager:
                     self.world_size,
                     self.model_weightdir,
                     self.adapter_dirs,
-                    self.input_params.max_total_token_num,
+                    (self.input_params.lowra_original_total_token_num
+                     if self.prefix_storage_layout in POOLED_MINI_LAYOUTS
+                     else self.input_params.max_total_token_num),
                     self.load_way,
                     self.mode,
                     input_params=self.input_params,
@@ -763,10 +818,14 @@ class RouterManager:
                     ret.append(self.model_rpcs[tp_rank].unmerge_adapter())
                 await asyncio.gather(*ret)
 
-            if not minibatch and not self.input_params.no_lora:
+            serial_streaming = self.input_params.lowra_prefix_mode in (LAYER_SERIAL_BINGXING, LAYER_SERIAL_ATTENTIONSTORE)
+            if (not minibatch or serial_streaming) and not self.input_params.no_lora:
+                reserve_dirs = batch.adapter_dirs
+                if minibatch and self.running_batch is not None:
+                    reserve_dirs = reserve_dirs | self.running_batch.adapter_dirs
                 ret = []
                 for tp_rank in range(self.world_size):
-                    ret.append(self.model_rpcs[tp_rank].offload_adapters(batch.adapter_dirs))
+                    ret.append(self.model_rpcs[tp_rank].offload_adapters(reserve_dirs))
                 await asyncio.gather(*ret)
 
             if batch.is_clear():
@@ -858,6 +917,7 @@ def start_router_process(args, router_port, detokenization_port, model_rpc_ports
                                enable_abort=args.enable_abort,
                                # mem_ratio=args.mem_ratio,
                                dummy=args.dummy,
+                               dummy_adapters=getattr(args, "dummy_adapters", False),
                                no_lora_swap=args.no_lora_swap,
                                no_lora_compute=args.no_lora_compute,
                                no_kernel=args.no_kernel,
@@ -869,6 +929,8 @@ def start_router_process(args, router_port, detokenization_port, model_rpc_ports
                                lowra_shared_prefix_len=args.lowra_shared_prefix_len,
                                lowra_wait_slo_ms=args.lowra_wait_slo_ms,
                                lowra_prefix_mode=args.lowra_prefix_mode,
+                               full_reconstruct_layout=getattr(args, "full_reconstruct_layout", "resident"),
+                               streamed_kv_b_first=getattr(args, "streamed_kv_b_first", False),
                                lowra_reconstruction_kernel=args.lowra_reconstruction_kernel,
                                lowra_reconstruction_workers=args.lowra_reconstruction_workers,
                                lowra_workspace_loras=args.lowra_workspace_loras,

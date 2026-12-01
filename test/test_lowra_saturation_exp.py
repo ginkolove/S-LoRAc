@@ -14,11 +14,57 @@ import unittest
 from unittest.mock import AsyncMock, MagicMock, patch
 
 from benchmarks.lowra_saturation_exp import RequestResult, decode_sse, summarize, trace_for, request_payload
-from benchmarks.lowra_saturation_exp import output_window_metrics, send_request, suite_summary
+from benchmarks.lowra_saturation_exp import MeanTPOT, output_window_metrics, send_request, suite_summary
 from slora.common.prefix_modes import FULL_REPREFILL, FULL_RECONSTRUCT, LAYER_SERIAL, normalize_prefix_mode
 
 
 class SaturationTests(unittest.TestCase):
+    def test_gpu_release_requires_consecutive_idle_memory_and_process_samples(self):
+        from benchmarks.lowra_saturation_exp import wait_for_gpu_release
+
+        # Memory can linger after the PID disappears. A new PID or a failed
+        # query between two idle samples must also restart the count.
+        readings = ["0", "", "76575", "", "512", "", "85", "941\n942", "0", "",
+                    subprocess.CalledProcessError(1, "nvidia-smi", stderr="probe failed"),
+                    "512", "", "48", ""]
+        with patch("subprocess.check_output", side_effect=readings) as query, patch("asyncio.sleep") as sleep:
+            result = asyncio.run(wait_for_gpu_release("GPU-test-1", 300, 512))
+        self.assertEqual(result["used_mib"], 48)
+        self.assertEqual(result["compute_pids"], [])
+        self.assertEqual(result["consecutive_idle_samples"], 2)
+        self.assertEqual(sleep.await_count, 7)
+        self.assertTrue(all(call.args == (2,) for call in sleep.await_args_list))
+        for call in query.call_args_list:
+            self.assertEqual(call.args[0][:3], ["nvidia-smi", "-i", "GPU-test-1"])
+
+    def test_gpu_release_timeout_blocks_the_server_and_leaves_attempt_resumable(self):
+        from benchmarks.lowra_saturation_exp import parse_args, run_suite
+
+        async def check_timeout(args):
+            now = 0
+
+            async def advance(seconds):
+                nonlocal now
+                now += seconds
+
+            loop = asyncio.get_running_loop()
+            with patch.object(loop, "time", side_effect=lambda: now), patch("asyncio.sleep", side_effect=advance):
+                with self.assertRaisesRegex(TimeoutError, r"GPU-test-0.*76575 MiB.*941"):
+                    await run_suite(args)
+
+        with tempfile.TemporaryDirectory() as directory:
+            options = ["bench", "--mode", "active-reprefill", "--output-dir", directory, "--trace-dir", directory,
+                       "--request-rates", "1", "--seeds", "42"]
+            with patch("sys.argv", options):
+                args = parse_args()
+            env = dict(CUDA_VISIBLE_DEVICES="GPU-test-0", SLORA_BENCHMARK_GPU_RELEASE_TIMEOUT="3",
+                       SLORA_BENCHMARK_GPU_IDLE_MAX_MIB="512")
+            with patch.dict("os.environ", env), patch("subprocess.check_output", side_effect=["76575", "941"] * 2), \
+                    patch("subprocess.Popen") as server:
+                asyncio.run(check_timeout(args))
+            server.assert_not_called()
+            self.assertFalse((Path(directory) / "manifest.json").exists())
+
     def test_online_flags_and_real_generation_do_not_use_reference_answer_length(self):
         from benchmarks.lowra_saturation_exp import parse_args, server_command
         with patch("sys.argv", ["bench", "--mode", LAYER_SERIAL, "--output-dir", "/tmp/online-test",
@@ -273,6 +319,35 @@ class SaturationTests(unittest.TestCase):
         event["finished"] = -1
         with self.assertRaises(ValueError):
             decode_sse([json.dumps(event)])
+
+    def test_mean_tpot_uses_final_token_arrival_and_equal_request_weights(self):
+        tpot = MeanTPOT()
+        args = SimpleNamespace(mode=LAYER_SERIAL, prompt_token_id=1, query_len=1,
+                               prefix_len=10, request_timeout=30)
+        request = dict(req_id="req", adapter_dir="adapter", req_time=0.)
+
+        def send(events, times, expected):
+            session = MagicMock()
+            response = session.post.return_value.__aenter__.return_value
+            response.status = 200
+            frames = []
+            for i, count in enumerate(events):
+                event = dict(token=dict(id=1), count_output_tokens=count, finished=i == len(events) - 1)
+                frames.extend([("data: " + json.dumps(event)).encode(), b"\n"])
+            response.content.readline = AsyncMock(side_effect=[*frames, b""])
+            args.output_len = expected
+            with patch("benchmarks.lowra_saturation_exp.time") as clock:
+                # EOF arrives much later than the last token.
+                clock.monotonic.side_effect = [0., *times, 20.]
+                return asyncio.run(send_request(session, "http://test", request, args, 0., tpot=tpot))
+
+        self.assertTrue(send([1], [2.], 1).success)
+        self.assertTrue(send([2, 4], [2., 3.], 4).success)
+        self.assertFalse(send([1, 3], [2., 3.], 4).success)
+        self.assertEqual(tpot.summary(), dict(tpot_mean_ms=None, tpot_request_count=0))
+        self.assertTrue(send([1, 3, 5], [2., 2.5, 3.], 5).success)  # 250 ms/token
+        self.assertTrue(send([1, 2], [7., 7.75], 2).success)  # 750 ms/token
+        self.assertEqual(tpot.summary(), dict(tpot_mean_ms=500., tpot_request_count=2))
 
     def test_output_windows_count_sse_deltas_at_receipt_across_boundaries(self):
         session = MagicMock()

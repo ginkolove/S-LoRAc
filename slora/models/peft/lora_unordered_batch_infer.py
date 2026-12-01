@@ -19,8 +19,9 @@ from slora._kernels import dispatch_bgmv
 
 class LoraUnorderedBatchInfer:
 
-    def __init__(self, base_model, adapters, infer_adapter=None):
+    def __init__(self, base_model, adapters, infer_adapter=None, *, capture_kv=None):
         self.base_model = base_model
+        self.capture_kv = capture_kv
 
         lora_layer_dim = [adapter.r if adapter is not None else 0 for adapter in adapters]
         self.max_lora_dim = max(lora_layer_dim)
@@ -126,15 +127,16 @@ class LoraUnorderedBatchInfer:
         infer_state.mem_manager = self.base_model.mem_manager
         if prefill_mem_index is not None and prefill_mem_index.numel() != total_token_num:
             raise ValueError("preallocated prefix indices must match the prefill token count")
-        infer_state.prefill_mem_index = (self.base_model.mem_manager.alloc(infer_state.total_token_num)
-                                        if prefill_mem_index is None else prefill_mem_index)
+        if self.capture_kv is None:
+            infer_state.prefill_mem_index = (self.base_model.mem_manager.alloc(infer_state.total_token_num)
+                                            if prefill_mem_index is None else prefill_mem_index)
+            init_bloc(b_loc, b_seq_len, max_len_in_batch, infer_state.prefill_mem_index)
         infer_state.prefill_key_buffer = torch.empty(
                 (infer_state.total_token_num, self.base_model.tp_k_head_num_, self.base_model.head_dim_),
                 dtype=torch.float16, device="cuda")
         infer_state.prefill_value_buffer = torch.empty(
                 (infer_state.total_token_num, self.base_model.tp_k_head_num_, self.base_model.head_dim_),
                 dtype=torch.float16, device="cuda")
-        init_bloc(b_loc, b_seq_len, max_len_in_batch, infer_state.prefill_mem_index)
         
         predict_logics = self._context_forward(input_ids, infer_state, no_lora_compute, return_logits)
         return predict_logics
@@ -265,9 +267,14 @@ class LoraUnorderedBatchInfer:
         # fetch k, v
         cache_k, cache_v = layer_infer._pre_cache_kv(infer_state, layer_weight)
         # gen new q, k, v (batch different adapters)
+        if self.lowra_frame is not None:
+            self.lowra_frame.before_qkv(layer_id)
         q = self._lora_get_qkv(layer_id, input1, cache_k, cache_v, infer_state, no_lora_compute)
         input1 = None
-        layer_infer._post_cache_kv(cache_k, cache_v, infer_state, layer_weight)
+        if self.capture_kv is None:
+            layer_infer._post_cache_kv(cache_k, cache_v, infer_state, layer_weight)
+        else:
+            self.capture_kv(cache_k, cache_v)
         # compute attention
         if self.lowra_frame is not None:
             self.lowra_frame.before_attention(layer_id)
@@ -323,6 +330,8 @@ class LoraUnorderedBatchInfer:
         # fetch k, v
         cache_k, cache_v = layer_infer._pre_cache_kv(infer_state, layer_weight)
         # gen new q, k, v (batch different adapters)
+        if self.lowra_frame is not None:
+            self.lowra_frame.before_qkv(layer_id)
         q = self._batch_lora_get_qkv(layer_id, input1, cache_k, cache_v, infer_state, no_lora_compute, no_lora_copy)
         input1 = None
         layer_infer._post_cache_kv(cache_k, cache_v, infer_state, layer_weight)

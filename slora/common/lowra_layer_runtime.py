@@ -7,8 +7,10 @@ from slora.common.prefix_indices import PrefixIndexCache, PrefixIndexedFrame
 from slora.common.lowra_reconstruct import lowra_reconstruct_batched
 from slora.common.lowra_reconstruct_kv import lowra_reconstruct_kv_batched
 from slora.common.lowra_reconstruct_bounded import lowra_reconstruct_bounded
-from slora.common.lowra_key_rope import rotate_delta_k_add_base
-from slora.common.prefix_modes import FULL_REPREFILL, LAYER_SERIAL, normalize_prefix_mode
+from slora.common.lowra_key_rope import reconstruct_paged_k_rope, rotate_delta_k_add_base
+from slora.common.prefix_modes import (
+    TOKEN_ROW_MINI_LAYOUTS, FULL_REPREFILL, LAYER_SERIAL, LAYER_SERIAL_BINGXING, normalize_prefix_mode,
+)
 
 
 PREFIX_MODES = (FULL_REPREFILL, LAYER_SERIAL, "layer_prefetch")
@@ -116,27 +118,54 @@ def cached_reconstruction_metadata(static, unique, infer_adapter, prefix_locs, c
     return metadata, (key, sources, versions, replace(metadata, prefix_locs=None)), False
 
 
-def reconstruct_prefix_layer(static, infer_adapter, metadata, layer_id, out_k, out_v):
+def reconstruct_prefix_layer(static, infer_adapter, metadata, layer_id, out_k, out_v, *,
+                             staged_mini=None, prefetch_next=None, mini_slot_ids=None, first_row=0,
+                             prepare_v=None, fuse_paged_k_rope=False):
     key_rope = getattr(static, "key_rope_cos", None) is not None
+    base_slot_ids = getattr(static, "base_slot_ids", None)
     b_buffer = infer_adapter.mem_manager.value_buffer[layer_id]
     if b_buffer.shape[1:] != (static.tp_k_head_num, static.head_dim):
         raise ValueError("adapter B packing does not match the local KV dimensions")
+    if mini_slot_ids is not None:
+        pool = infer_adapter.mem_manager
+        mini_k = pool.key_buffer[layer_id].view(-1, pool.cell_size)
+        mini_v = pool.value_buffer[layer_id].view(-1, pool.cell_size)
+    elif staged_mini is not None:
+        mini_k = mini_v = staged_mini
+    else:
+        mini_k, mini_v = static.mini_k[layer_id], static.mini_v[layer_id]
     for base, mini, b_locs, out, embed in (
-        (static.base_k[layer_id], static.mini_k[layer_id], metadata.k_b_locs,
+        (static.base_k[layer_id], mini_k, metadata.k_b_locs,
          out_k, static.kv_embed_dim_k),
-        (static.base_v[layer_id], static.mini_v[layer_id], metadata.v_b_locs,
+        (static.base_v[layer_id], mini_v, metadata.v_b_locs,
          out_v, static.kv_embed_dim_v),
     ):
-        lowra_reconstruct_batched(
-            base.view(static.prefix_len, embed), mini, b_buffer.view(-1, embed),
-            out.view(-1, embed), metadata.prefix_locs, b_locs,
-            metadata.rank_starts, metadata.rank_lens, metadata.scalings,
-            b_packed=True,
-            add_base=not key_rope or out is out_v,
-        )
-    if key_rope:
+        if prepare_v is not None and out is out_v:
+            prepare_v(layer_id)
+        if fuse_paged_k_rope and key_rope and out is out_k:
+            reconstruct_paged_k_rope(base, mini, b_buffer, out, metadata, mini_slot_ids,
+                                     static.key_rope_cos, static.key_rope_sin,
+                                     first_row=first_row, base_slot_ids=base_slot_ids)
+        else:
+            lowra_reconstruct_batched(
+                base.view(-1, embed), mini, b_buffer.view(-1, embed),
+                out.view(-1, embed), metadata.prefix_locs, b_locs,
+                metadata.rank_starts, metadata.rank_lens, metadata.scalings,
+                b_packed=True,
+                add_base=not key_rope or out is out_v,
+                packed_mini_side=None if staged_mini is None else int(out is out_v),
+                mini_slot_ids=mini_slot_ids,
+                mini_token_rows=mini_slot_ids is not None and static.layout in TOKEN_ROW_MINI_LAYOUTS,
+                first_row=first_row, base_slot_ids=base_slot_ids,
+            )
+        if prefetch_next is not None and out is out_k:
+            # K is queued on the compute stream. Submit the next layer's DMA
+            # without waiting for this layer's V and RoPE launches.
+            prefetch_next(layer_id + 1)
+    if key_rope and not fuse_paged_k_rope:
         rotate_delta_k_add_base(static.base_k[layer_id], out_k, metadata.prefix_locs,
-                                static.key_rope_cos, static.key_rope_sin)
+                                static.key_rope_cos, static.key_rope_sin, first_row=first_row,
+                                base_slot_ids=base_slot_ids)
 
 
 def reconstruct_prefix_layer_fused_kv(static, infer_adapter, metadata, layer_id, out_k, out_v):
@@ -197,11 +226,14 @@ def select_prefetch_reconstruction(static, metadata, capability):
 
 
 class LowRALayerRuntime:
+    supported_modes = PREFIX_MODES
+    serial_kernel = "split"
+
     def __init__(self, static_store, mem_manager, mode, profiler=None, workspace_lora_limit=None,
                  prefetch_reconstruction="auto", prefetch_workers=None,
                  reconstruction_kernel="auto", reconstruction_workers=None):
         mode = normalize_prefix_mode(mode)
-        if mode not in PREFIX_MODES:
+        if mode not in self.supported_modes:
             raise ValueError("unknown prefix mode: %s" % mode)
         if reconstruction_kernel not in ("auto", "bounded"):
             raise ValueError("unknown reconstruction kernel: %s" % reconstruction_kernel)
@@ -241,7 +273,7 @@ class LowRALayerRuntime:
         self.index_cache = PrefixIndexCache()
 
     def _prepare_metadata(self, unique, infer_adapter, prefix_locs):
-        if self.mode != "layer_prefetch" and self.reconstruction_kernel != "bounded":
+        if self.mode not in ("layer_prefetch", LAYER_SERIAL_BINGXING) and self.reconstruction_kernel != "bounded":
             return prepare_reconstruction_metadata(self.static_store, unique, infer_adapter, prefix_locs)
         metadata, self._metadata_cache, reused = cached_reconstruction_metadata(
             self.static_store, unique, infer_adapter, prefix_locs, self._metadata_cache)
@@ -250,6 +282,9 @@ class LowRALayerRuntime:
         else:
             self.metadata_builds += 1
         return metadata
+
+    def _make_frame(self, unique, infer_adapter, metadata, prefix_locs, request_ids):
+        return LowRALayerFrame(self, infer_adapter, metadata, prefix_locs, len(unique), request_ids)
 
     def prepare(self, adapter_dirs, infer_adapter, prefix_by_dir=None, reserve_tokens=0):
         if any(directory is None for directory in adapter_dirs):
@@ -268,7 +303,7 @@ class LowRALayerRuntime:
         try:
             if self.mode != FULL_REPREFILL:
                 metadata = self._prepare_metadata(unique, infer_adapter, prefix_locs)
-            frame = LowRALayerFrame(self, infer_adapter, metadata, prefix_locs, len(unique), request_ids)
+            frame = self._make_frame(unique, infer_adapter, metadata, prefix_locs, request_ids)
             if self.mode == "layer_prefetch" or self.reconstruction_kernel == "bounded":
                 if self.prefetch_reconstruction == "auto":
                     if self.capability is None:
@@ -286,7 +321,7 @@ class LowRALayerRuntime:
                             self._default_prefetch_workers = 12 * sms
                         frame.prefetch_workers = self._default_prefetch_workers
             self.last_reconstruction_kernel = (frame.prefetch_reconstruction
-                if self.mode == "layer_prefetch" or self.reconstruction_kernel == "bounded" else "split")
+                if self.mode == "layer_prefetch" or self.reconstruction_kernel == "bounded" else self.serial_kernel)
             self.last_reconstruction_workers = (frame.prefetch_workers
                 if self.last_reconstruction_kernel == "bounded" else None)
         except Exception:

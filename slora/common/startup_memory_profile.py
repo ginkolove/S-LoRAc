@@ -167,7 +167,8 @@ def run_startup_profile(router, spec_path):
             run_batch("partial_retention", [d], [1], [1], retained)
     torch.cuda.synchronize()
     static = params.lowra_static_token_num
+    dynamic = pool.tot_size - pool.static_base_slots
     output.write_text(json.dumps(dict(mode=params.lowra_prefix_mode, trace_sha256=spec["trace_sha256"],
-                                      pool_tokens=pool.tot_size + static, dynamic_pool_slots=pool.tot_size,
+                                      pool_tokens=dynamic + static, dynamic_pool_slots=dynamic,
                                       static_token_equivalents=static, slot_bytes=pool.get_memory_size() // pool.tot_size,
                                       phases=phases, shapes=shapes), indent=2) + "\n")

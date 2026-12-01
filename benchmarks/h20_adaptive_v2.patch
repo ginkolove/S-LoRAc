@@ -18,7 +18,7 @@
  _ALIASES = {mode: mode for mode in PREFIX_MODES}
 --- a/slora/server/router/manager.py
 +++ b/slora/server/router/manager.py
-@@ -33,16 +33,18 @@
+@@ -34,9 +34,10 @@
  from slora.server.router.full_reprefill_req_queue import FullReprefillReqQueue
  from slora.server.router.online_req_queue import OnlineReqQueue
  from slora.server.router.adaptive_req_queue import AdaptiveReqQueue
@@ -28,9 +28,11 @@
 -from slora.common.prefix_modes import ACTIVE_REPREFILL, CPU_MODES, CPU_FIXED_R64, CPU_PIN_COUNTS, FULL_REPREFILL, FULL_RECONSTRUCT, LAYER_RETAINED, LAYER_ADAPTIVE, normalize_prefix_mode
 +from slora.common.prefix_modes import ACTIVE_REPREFILL, CPU_MODES, CPU_FIXED_R64, CPU_PIN_COUNTS, FULL_REPREFILL, FULL_RECONSTRUCT, LAYER_RETAINED, LAYER_ADAPTIVE, LAYER_ADAPTIVE_V2, ADAPTIVE_MODES, normalize_prefix_mode
  from slora.common.service_cycles import ServiceCycleRecorder
+ from slora.common.prefix_modes import CPU_FULL_UPLOAD_LAYOUTS, PINGPONG_LAYOUTS, STREAMED_RECONSTRUCT_LAYOUTS
  
- 
+@@ -44,8 +45,9 @@
  def get_scheduler(input_params, adapter_dirs):
+     mini_slot_width = getattr(input_params, "mini_slot_width", None)
      if getattr(input_params, "scheduler", "slora") == "online":
 -        adaptive = input_params.lowra_prefix_mode == LAYER_ADAPTIVE
 -        queue_class = AdaptiveReqQueue if adaptive else OnlineReqQueue
@@ -51,19 +53,19 @@
              raise ValueError("online scheduling currently requires the FP16 Unified Paging path")
 --- a/slora/server/router/model_infer/model_rpc.py
 +++ b/slora/server/router/model_infer/model_rpc.py
-@@ -31,7 +31,7 @@
- from slora.common.full_reconstruct import FullReconstructPrefixKVCache, FullReconstructRuntime
+@@ -33,7 +33,7 @@
+                                            create_full_reconstruct_runtime, create_prefix_store)
  from slora.common.lowra_retained import RetainedPrefixKVCache, RetainedLayerRuntime
  from slora.common.lowra_adaptive import AdaptivePrefixKVCache, AdaptiveLayerRuntime
 -from slora.common.prefix_modes import FULL_REPREFILL, FULL_RECONSTRUCT, LAYER_RETAINED, LAYER_ADAPTIVE, normalize_prefix_mode
 +from slora.common.prefix_modes import FULL_REPREFILL, FULL_RECONSTRUCT, LAYER_RETAINED, LAYER_ADAPTIVE, ADAPTIVE_MODES, normalize_prefix_mode
  from slora.common.prefix_modes import ACTIVE_REPREFILL, CPU_PIN_COUNTS, CPU_MODES
+ from slora.common.prefix_modes import PACKED_V1CACHE_LAYOUTS, V1CACHE_LAYOUTS
  from slora.common.prefix_source_cache import ActivePrefixCache, HostPrefixBank
- from slora.utils.infer_utils import set_random_seed
-@@ -203,7 +203,7 @@
-                     pinned_lora_dirs=list(lora_rank_map)[:getattr(input_params, "lowra_pin_hot_adapters", 0)])
-                 self.lowra_runtime = FullReconstructRuntime(
-                     static_store, self.model.mem_manager, self.lowra_prefix_cache)
+@@ -204,7 +204,7 @@
+                 self.lowra_runtime = create_full_reconstruct_runtime(
+                     layout, static_store, self.model.mem_manager, self.lowra_prefix_cache,
+                     kv_b_first=getattr(input_params, "streamed_kv_b_first", False))
 -            elif input_params.lowra_prefix_mode == LAYER_ADAPTIVE:
 +            elif input_params.lowra_prefix_mode in ADAPTIVE_MODES:
                  self.lowra_prefix_cache = AdaptivePrefixKVCache(static_store.prefix_len, self.model.mem_manager)
@@ -80,10 +82,10 @@
 --- a/slora/server/input_params.py
 +++ b/slora/server/input_params.py
 @@ -1,4 +1,4 @@
--from slora.common.prefix_modes import CPU_MODES, FULL_REPREFILL, LAYER_SERIAL, LAYER_PREFETCH, LAYER_RETAINED, LAYER_ADAPTIVE, normalize_prefix_mode
-+from slora.common.prefix_modes import CPU_MODES, FULL_REPREFILL, LAYER_SERIAL, LAYER_PREFETCH, LAYER_RETAINED, LAYER_ADAPTIVE, ADAPTIVE_MODES, normalize_prefix_mode
+-from slora.common.prefix_modes import CPU_MODES, FULL_REPREFILL, FULL_RECONSTRUCT, FULL_RECONSTRUCT_LAYOUTS, LAYER_SERIAL, LAYER_PREFETCH, LAYER_RETAINED, LAYER_ADAPTIVE, normalize_prefix_mode
++from slora.common.prefix_modes import CPU_MODES, FULL_REPREFILL, FULL_RECONSTRUCT, FULL_RECONSTRUCT_LAYOUTS, LAYER_SERIAL, LAYER_PREFETCH, LAYER_RETAINED, LAYER_ADAPTIVE, ADAPTIVE_MODES, normalize_prefix_mode
  from slora.common.space_plan_config import SpacePlanConfig
- 
+ from slora.common.prefix_modes import B_FIRST_LAYOUTS, STREAMED_RECONSTRUCT_LAYOUTS
  
 @@ -117,7 +117,7 @@
          self.lowra_wait_slo_ms = lowra_wait_slo_ms
@@ -137,7 +139,7 @@
 -    FULL_REPREFILL, FULL_RECONSTRUCT, LAYER_SERIAL, LAYER_RETAINED, LAYER_PREFETCH, LAYER_ADAPTIVE,
 +    FULL_REPREFILL, FULL_RECONSTRUCT, LAYER_SERIAL, LAYER_RETAINED, LAYER_PREFETCH, LAYER_ADAPTIVE, ADAPTIVE_MODES,
      CPU_MODES, CPU_FIXED, CPU_FIXED_R64, CPU_PIN_COUNTS, ACTIVE_REPREFILL, FULL_REPREFILL_MODES, PREFILL_BUILD_MODES, PREFIX_MODES,
-     normalize_prefix_mode,
+     normalize_prefix_mode, STREAMED_RECONSTRUCT_LAYOUTS, B_FIRST_LAYOUTS,
  )
 @@ -408,7 +408,7 @@
      if getattr(args, "max_active_loras", None) is not None:

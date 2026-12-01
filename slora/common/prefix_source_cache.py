@@ -6,14 +6,18 @@ from pathlib import Path
 import torch
 
 from slora.common.full_reprefill import FullPrefixKVCache
-from slora.common.prefix_modes import ACTIVE_REPREFILL, CPU_PIN_COUNTS, CPU_MODES, CPU_READ, IMPRESS
+from slora.common.prefix_modes import (
+    ACTIVE_REPREFILL, ATTENTIONSTORE_MODES, CPU_PIN_COUNTS, CPU_MODES, CPU_READ, IMPRESS,
+    LAYER_SERIAL_ATTENTIONSTORE,
+)
 
 
 IMPRESS_SEED = 42
 
 
 class HostPrefixBank:
-    def __init__(self, pool, prefix_ids, adapter_dirs, byte_cap=None, *, mode=CPU_READ, impress_read_percent=None):
+    def __init__(self, pool, prefix_ids, adapter_dirs, byte_cap=None, *, mode=CPU_READ, impress_read_percent=None,
+                 auto_size=False, allow_alias=None):
         self.pool = pool
         self.prefix_ids = tuple(prefix_ids)
         self.entries = {}
@@ -22,15 +26,23 @@ class HostPrefixBank:
         dirs = tuple(adapter_dirs)
         if not dirs or len(set(dirs)) != len(dirs) or not self.entry_bytes:
             raise ValueError("CPU prefix bank needs distinct adapters and nonempty prefixes")
+        self.allow_alias = mode != LAYER_SERIAL_ATTENTIONSTORE if allow_alias is None else allow_alias
+        self.auto_size = mode in ATTENTIONSTORE_MODES or auto_size
+        if self.auto_size:
+            budget = self.available_host_bytes() * 9 // 10
+            if mode in ATTENTIONSTORE_MODES:
+                # Two bounded pinned slabs stage the pageable bank for asynchronous DMA.
+                row = pool.key_buffer[0][0]
+                row_bytes = row.numel() * row.element_size()
+                self.staging_rows = min(len(self.prefix_ids), max(1, (16 << 20) // row_bytes))
+                budget = max(0, budget - 2 * self.staging_rows * row_bytes)
+            byte_cap = budget if byte_cap is None else min(byte_cap, budget)
         count = len(dirs) if byte_cap is None else min(len(dirs), byte_cap // self.entry_bytes)
         if count < 1:
             raise ValueError("host prefix pool cap %d bytes cannot fit one complete prefix (%d bytes)"
                              % (byte_cap, self.entry_bytes))
         self.byte_cap = byte_cap
-        self.physical_dirs = dirs[:count]
-        # Only the host address aliases. Admission, device slots and copies are
-        # still keyed by the requested adapter, not by its representative.
-        self.source_for = {d: self.physical_dirs[i % count] for i, d in enumerate(dirs)}
+        self._map_sources(dirs, count)
 
         length = len(self.prefix_ids)
         self.transfer_tokens = length
@@ -50,8 +62,33 @@ class HostPrefixBank:
             self.impress_order = torch.cat((kept, dropped)).to(pool.key_buffer[0].device)
         self.transfer_bytes = self.transfer_tokens * (self.entry_bytes // length)
 
-    def check_capacity(self):
-        # Pageable host tensors, not hundreds of GB of page-locked allocations.
+    def _map_sources(self, dirs, count):
+        if not self.allow_alias and count < len(dirs):
+            raise ValueError(f"CPU prefix bank fits {count} of {len(dirs)} distinct adapter prefixes; "
+                             "increase host capacity or reduce the configured adapter count")
+        self.physical_dirs = dirs[:count]
+        # GPU admission, slots and copies are still keyed by the requested adapter.
+        self.source_for = {d: self.physical_dirs[i % count] for i, d in enumerate(dirs)}
+
+    def capture_directories(self):
+        if not self.auto_size:
+            yield from self.physical_dirs
+            return
+        # Other workers can consume DRAM during a long bank prefill.
+        for count, directory in enumerate(self.physical_dirs):
+            available = self.available_host_bytes()
+            captured = count * self.entry_bytes
+            if captured + self.entry_bytes > (available + captured) * 9 // 10:
+                if not count:
+                    raise RuntimeError(f"available host memory {available} bytes cannot fit one complete "
+                                       f"prefix ({self.entry_bytes} bytes) with the reserved headroom")
+                self._map_sources(tuple(self.source_for), count)
+                break
+            yield directory
+
+    @staticmethod
+    def available_host_bytes():
+        """Available physical memory, bounded by any enclosing cgroup v2 limits."""
         available = int(Path("/proc/meminfo").read_text().split("MemAvailable:")[1].split()[0]) * 1024
         groups = Path("/proc/self/cgroup").read_text().splitlines()
         for line in groups:
@@ -65,6 +102,10 @@ class HostPrefixBank:
                     if limit.exists() and limit.read_text().strip() != "max":
                         available = min(available, int(limit.read_text()) -
                                         int((parent / "memory.current").read_text()))
+        return available
+
+    def check_capacity(self):
+        available = self.available_host_bytes()
         needed = self.entry_bytes * len(self.physical_dirs)
         if needed > available * 0.9:
             raise RuntimeError("CPU prefix bank needs %d bytes; available %d (10%% headroom required). "

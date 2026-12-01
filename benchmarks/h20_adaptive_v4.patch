@@ -26,7 +26,7 @@
                  raise ValueError("space-plan-%s must be a positive integer" % name)
 --- a/slora/server/router/manager.py
 +++ b/slora/server/router/manager.py
-@@ -35,9 +35,10 @@
+@@ -36,9 +36,10 @@
  from slora.server.router.adaptive_req_queue import AdaptiveReqQueue
  from slora.server.router.h20_adaptive_v2 import AdaptiveV2ReqQueue
  from slora.server.router.h20_adaptive_v3 import AdaptiveV3ReqQueue
@@ -36,7 +36,7 @@
 -from slora.common.prefix_modes import ACTIVE_REPREFILL, CPU_MODES, CPU_FIXED_R64, CPU_PIN_COUNTS, FULL_REPREFILL, FULL_RECONSTRUCT, LAYER_RETAINED, LAYER_ADAPTIVE, LAYER_ADAPTIVE_V2, LAYER_ADAPTIVE_V3, ADAPTIVE_MODES, normalize_prefix_mode
 +from slora.common.prefix_modes import ACTIVE_REPREFILL, CPU_MODES, CPU_FIXED_R64, CPU_PIN_COUNTS, FULL_REPREFILL, FULL_RECONSTRUCT, LAYER_RETAINED, LAYER_ADAPTIVE, LAYER_ADAPTIVE_V2, LAYER_ADAPTIVE_V3, LAYER_ADAPTIVE_V4, ADAPTIVE_MODES, normalize_prefix_mode
  from slora.common.service_cycles import ServiceCycleRecorder
- 
+ from slora.common.prefix_modes import CPU_FULL_UPLOAD_LAYOUTS, PINGPONG_LAYOUTS, STREAMED_RECONSTRUCT_LAYOUTS
  
 @@ -45,7 +46,7 @@
      if getattr(input_params, "scheduler", "slora") == "online":
@@ -78,17 +78,17 @@
          for req_id, (new_token_id, new_gen_metadata) in req_ans.items():
 --- a/slora/server/router/model_infer/model_rpc.py
 +++ b/slora/server/router/model_infer/model_rpc.py
-@@ -32,7 +32,7 @@
+@@ -34,7 +34,7 @@
  from slora.common.lowra_retained import RetainedPrefixKVCache, RetainedLayerRuntime
  from slora.common.lowra_adaptive import AdaptivePrefixKVCache, AdaptiveLayerRuntime
  from slora.common.h20_adaptive_v3_runtime import AdaptiveV3LayerRuntime, AdaptiveV3PrefixKVCache
 -from slora.common.prefix_modes import FULL_REPREFILL, FULL_RECONSTRUCT, LAYER_RETAINED, LAYER_ADAPTIVE_V3, ADAPTIVE_MODES, normalize_prefix_mode
 +from slora.common.prefix_modes import FULL_REPREFILL, FULL_RECONSTRUCT, LAYER_RETAINED, LAYER_ADAPTIVE_V3, LAYER_ADAPTIVE_V4, ADAPTIVE_MODES, normalize_prefix_mode
  from slora.common.prefix_modes import ACTIVE_REPREFILL, CPU_PIN_COUNTS, CPU_MODES
+ from slora.common.prefix_modes import PACKED_V1CACHE_LAYOUTS, V1CACHE_LAYOUTS
  from slora.common.prefix_source_cache import ActivePrefixCache, HostPrefixBank
- from slora.utils.infer_utils import set_random_seed
-@@ -206,7 +206,7 @@
-                     static_store, self.model.mem_manager, self.lowra_prefix_cache)
+@@ -207,7 +207,7 @@
+                     kv_b_first=getattr(input_params, "streamed_kv_b_first", False))
              elif input_params.lowra_prefix_mode in ADAPTIVE_MODES:
                  cache_cls, runtime_cls = AdaptivePrefixKVCache, AdaptiveLayerRuntime
 -                if input_params.lowra_prefix_mode == LAYER_ADAPTIVE_V3:

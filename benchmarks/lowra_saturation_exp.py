@@ -32,15 +32,18 @@ sys.path.insert(0, str(ROOT))
 
 from benchmarks.lowra_shared_ratio_exp import expand_adapter_dirs, zipf_probs
 from slora.common.prefix_modes import (
-    FULL_REPREFILL, FULL_RECONSTRUCT, LAYER_SERIAL, LAYER_RETAINED, LAYER_PREFETCH, LAYER_ADAPTIVE,
-    CPU_MODES, CPU_FIXED, CPU_FIXED_R64, CPU_PIN_COUNTS, ACTIVE_REPREFILL, FULL_REPREFILL_MODES, PREFILL_BUILD_MODES, PREFIX_MODES,
-    normalize_prefix_mode,
+    FULL_REPREFILL, FULL_RECONSTRUCT, LAYER_SERIAL, LAYER_SERIAL_BINGXING, LAYER_RETAINED, LAYER_PREFETCH, LAYER_ADAPTIVE,
+    CPU_MODES, CPU_FIXED, CPU_FIXED_R64, CPU_PIN_COUNTS, ACTIVE_REPREFILL, FULL_PROMPT_MODES, PREFILL_BUILD_MODES, PREFIX_MODES,
+    normalize_prefix_mode, STREAMED_RECONSTRUCT_LAYOUTS, B_FIRST_LAYOUTS,
 )
 from slora.common.space_plan_config import add_space_plan_arguments, space_plan_command, space_plan_options
 from benchmarks.saturation_cycles import decode_cache_entries, summarize_cycles
-from slora.common.prefix_modes import IMPRESS, add_impress_read_argument
+from slora.common.prefix_modes import (
+    ATTENTIONSTORE_MODES, HOST_PREFIX_MODES, IMPRESS, LAYER_SERIAL_ATTENTIONSTORE,
+    add_impress_read_argument, add_full_reconstruct_layout_argument,
+)
 from benchmarks.lmsys_maf_trace import (
-    HF_PROFILE, PROFILE_SCHEMAS, hf_rank_counts, hf_adapter_layout, trace_profile, load_trace,
+    HF_PROFILE, MAF_MAPPINGS, PROFILE_SCHEMAS, hf_rank_counts, hf_adapter_layout, trace_profile, load_trace,
     validate_run, bind_requests,
 )
 
@@ -65,6 +68,20 @@ class RequestResult:
     expected_output_tokens: int = 0
     source_id: object = None
     adapter_index: object = None
+
+
+@dataclass
+class MeanTPOT:
+    total_ms: float = 0.0
+    requests: int = 0
+
+    def add(self, first_token, last_token, output_tokens):
+        self.total_ms += 1000 * (last_token - first_token) / (output_tokens - 1)
+        self.requests += 1
+
+    def summary(self):
+        return dict(tpot_mean_ms=self.total_ms / self.requests if self.requests else None,
+                    tpot_request_count=self.requests)
 
 
 def write_json(path, value):
@@ -154,7 +171,7 @@ def request_payload(request, args):
         if output_len <= 0:
             raise ValueError("request has no context space left for generation")
     inputs = query_ids
-    if normalize_prefix_mode(args.mode) in FULL_REPREFILL_MODES or getattr(args, "send_full_prompt", False):
+    if normalize_prefix_mode(args.mode) in FULL_PROMPT_MODES or getattr(args, "send_full_prompt", False):
         inputs = [args.prompt_token_id] * args.prefix_len + query_ids
     return dict(req_id=request["req_id"], lora_dir=request["adapter_dir"],
                    inputs=inputs,
@@ -164,8 +181,9 @@ def request_payload(request, args):
                                      query_len=len(query_ids), decode_len=output_len))
 
 
-async def send_request(session, server, request, args, origin, output_counts=None):
+async def send_request(session, server, request, args, origin, output_counts=None, tpot=None):
     start = time.monotonic()
+    window_seconds = getattr(args, "output_window_seconds", OUTPUT_WINDOW_SECONDS)
     result = RequestResult(request["req_id"], request["adapter_dir"], request["req_time"],
                            start - origin, None, 0.0, 0, 0, False, False, None, None)
     payload = request_payload(request, args)
@@ -173,6 +191,7 @@ async def send_request(session, server, request, args, origin, output_counts=Non
     result.expected_output_tokens = payload["parameters"]["max_new_tokens"]
     result.source_id = request.get("source_id")
     result.adapter_index = request.get("adapter_index")
+    first_event_tokens = 0
     try:
         timeout = aiohttp.ClientTimeout(total=args.request_timeout)
         async with session.post(server + "/generate_stream", json=payload, timeout=timeout) as response:
@@ -196,12 +215,13 @@ async def send_request(session, server, request, args, origin, output_counts=Non
                         raise ValueError("nonmonotonic token count or events after completion")
                     received = time.monotonic() - origin
                     if output_counts is not None:
-                        window = int(received // OUTPUT_WINDOW_SECONDS)
+                        window = int(received // window_seconds)
                         output_counts[window] += count - result.output_tokens
                     result.output_tokens = count
                     result.stream_events += 1
                     if result.first_token_time is None:
                         result.first_token_time = received
+                        first_event_tokens = count
                     result.finished = finished
             length_ok = (0 < result.output_tokens <= result.expected_output_tokens
                          if getattr(args, "generation_mode", "trace") == "eos"
@@ -209,7 +229,11 @@ async def send_request(session, server, request, args, origin, output_counts=Non
             if not result.finished or not length_ok:
                 raise ValueError("incomplete generation: finished=%s tokens=%s expected=%s" %
                                  (result.finished, result.output_tokens, result.expected_output_tokens))
-            result.success = True
+        # A coalesced first event cannot timestamp token 1. Later events
+        # may coalesce freely because their cumulative token counts are known.
+        if tpot is not None and first_event_tokens == 1 and result.output_tokens > 1:
+            tpot.add(result.first_token_time, received, result.output_tokens)
+        result.success = True
     except asyncio.CancelledError:
         result.error = "cancelled or drain timeout"
     except Exception as exc:
@@ -218,17 +242,18 @@ async def send_request(session, server, request, args, origin, output_counts=Non
     return result
 
 
-async def replay(session, server, requests, args, results_path, origin, output_counts=None):
+async def replay(session, server, requests, args, results_path, origin, output_counts=None, tpot=None):
     results = []
     tasks = []
+    window_seconds = args.output_window_seconds
     if output_counts is None:
         output_counts = Counter()
 
     async def report_windows():
         index = 0
         while True:
-            start = index * OUTPUT_WINDOW_SECONDS
-            end = start + OUTPUT_WINDOW_SECONDS
+            start = index * window_seconds
+            end = start + window_seconds
             await asyncio.sleep(max(0.0, origin + end - time.monotonic()))
             tokens = output_counts[index]
             if len(results) == len(requests):
@@ -238,13 +263,13 @@ async def replay(session, server, requests, args, results_path, origin, output_c
                 if last_completion == end:
                     tokens += output_counts[index + 1]
             print(f"{results_path.stem} {start}–{end} s: {tokens} output tokens, "
-                  f"{tokens / OUTPUT_WINDOW_SECONDS:.2f} tok/s", flush=True)
+                  f"{tokens / window_seconds:.2f} tok/s", flush=True)
             index += 1
 
     with results_path.open("w") as output, tqdm(total=len(requests), desc=results_path.stem,
                                                 unit="req", mininterval=5) as progress:
         async def worker(request):
-            result = await send_request(session, server, request, args, origin, output_counts)
+            result = await send_request(session, server, request, args, origin, output_counts, tpot)
             results.append(result)
             output.write(json.dumps(asdict(result), allow_nan=False) + "\n")
             output.flush()
@@ -280,13 +305,13 @@ def distribution(values):
                 **{"p%s" % q: float(np.percentile(values, q)) for q in (50, 95, 99)})
 
 
-def output_window_metrics(counts, elapsed, valid):
+def output_window_metrics(counts, elapsed, valid, window_seconds=OUTPUT_WINDOW_SECONDS):
     """Client-delivered output from replay start through the last request, including drain."""
     windows = []
-    for index in range(math.ceil(elapsed / OUTPUT_WINDOW_SECONDS)):
-        start = index * OUTPUT_WINDOW_SECONDS
-        end = min(start + OUTPUT_WINDOW_SECONDS, elapsed)
-        complete = end == start + OUTPUT_WINDOW_SECONDS
+    for index in range(math.ceil(elapsed / window_seconds)):
+        start = index * window_seconds
+        end = min(start + window_seconds, elapsed)
+        complete = end == start + window_seconds
         tokens = counts.get(index, 0)
         # Internal boundaries belong to the next window. Include the replay endpoint in the last.
         if complete and end == elapsed:
@@ -295,7 +320,7 @@ def output_window_metrics(counts, elapsed, valid):
                             output_tokens_per_s=tokens / (end - start)))
     full_windows = (window for window in windows if window["complete"])
     peak = max(full_windows, key=lambda window: window["output_tokens"], default=None) if valid else None
-    return dict(output_windows_10s=windows, peak_output_window_10s=peak)
+    return {f"output_windows_{window_seconds}s": windows, f"peak_output_window_{window_seconds}s": peak}
 
 
 def summarize(results, args):
@@ -465,7 +490,7 @@ def server_command(args, stats_path):
             command.extend(["--lowra-retain-top-k", str(args.retain_top_k)])
     if args.pin_hot_adapters:
         command.extend(["--lowra-pin-hot-adapters", str(args.pin_hot_adapters)])
-    if args.mode in CPU_MODES:
+    if args.mode in HOST_PREFIX_MODES:
         command.extend(["--cpu-prefix-token-id", str(args.prompt_token_id)])
         if getattr(args, "cpu_prefix_pool_gb", None) is not None:
             command.extend(["--cpu-prefix-pool-gb", str(args.cpu_prefix_pool_gb)])
@@ -475,10 +500,16 @@ def server_command(args, stats_path):
         command.extend(["--cpu-fixed-hot-indices", *map(str, args.fixed_hot_indices)])
     if getattr(args, "reuse_next_reconstructed", False):
         command.append("--reuse-next-reconstructed")
+    if getattr(args, "full_reconstruct_layout", "resident") != "resident":
+        command.extend(["--full-reconstruct-layout", args.full_reconstruct_layout])
+        if getattr(args, "streamed_kv_b_first", False):
+            command.append("--streamed-kv-b-first")
     for directory in adapter_dirs_for_run(args):
         command.extend(["--lora-dirs", directory])
     if args.dummy:
         command.append("--dummy")
+    elif getattr(args, "dummy_adapters", False):
+        command.append("--dummy-adapters")
     return command
 
 
@@ -497,6 +528,48 @@ def stop_server(process):
     except ProcessLookupError:
         pass
     process.wait()
+
+
+async def wait_for_gpu_release(gpu_uuid, timeout, max_used_mib):
+    """Wait for two idle samples on the physical board before creating a CUDA context."""
+    if not gpu_uuid.startswith("GPU-") or "," in gpu_uuid:
+        raise ValueError("GPU release checks require one physical GPU UUID in CUDA_VISIBLE_DEVICES")
+    clock = asyncio.get_running_loop().time
+    started = clock()
+    deadline = started + timeout
+
+    def query(field):
+        return subprocess.check_output(
+            ["nvidia-smi", "-i", gpu_uuid, field, "--format=csv,noheader,nounits"],
+            text=True, stderr=subprocess.PIPE, timeout=max(0, min(5, deadline - clock()))).strip()
+
+    consecutive = 0
+    next_notice = started
+    status = "no sample"
+    while clock() < deadline:
+        try:
+            used = int(query("--query-gpu=memory.used"))
+            pids = [int(pid) for pid in query("--query-compute-apps=pid").split()]
+            if used < 0 or any(pid <= 0 for pid in pids):
+                raise ValueError(f"invalid memory or PID reading: {used}, {pids}")
+        except (OSError, subprocess.SubprocessError, ValueError) as exc:
+            consecutive = 0
+            status = f"nvidia-smi query failed: {getattr(exc, 'stderr', None) or exc}"
+        else:
+            consecutive = consecutive + 1 if used <= max_used_mib and not pids else 0
+            status = f"{used} MiB used, compute PIDs {pids}"
+            if consecutive == 2 and clock() < deadline:
+                elapsed = clock() - started
+                print(f"GPU {gpu_uuid} ready after {elapsed:.1f}s: {status}", flush=True)
+                return dict(gpu_uuid=gpu_uuid, used_mib=used, compute_pids=pids, max_used_mib=max_used_mib,
+                            consecutive_idle_samples=consecutive, waited_seconds=elapsed)
+        now = clock()
+        if not consecutive and now >= next_notice:
+            print(f"Waiting for GPU {gpu_uuid} to release memory (limit {max_used_mib} MiB): {status}", flush=True)
+            next_notice = now + 30
+        await asyncio.sleep(max(0, min(2, deadline - now)))
+    raise TimeoutError(f"GPU {gpu_uuid} did not reach two idle samples within {timeout}s "
+                       f"(limit {max_used_mib} MiB). Last check: {status}")
 
 
 async def wait_ready(session, server, process, timeout):
@@ -534,8 +607,9 @@ async def reset_runtime(server, operation_id, process, timeout=120):
                         raise RuntimeError("server did not acknowledge reset operation " + operation_id)
                     if response.status == 200 and result.get("ok"):
                         ranks = result["stats"]["per_rank"]
-                        if not ranks or any(r["free_slots_after"] != r["total_slots"] for r in ranks):
-                            raise RuntimeError("runtime reset did not confirm all slots free: %s" % ranks)
+                        if not ranks or any(r["free_slots_after"] + r.get("base_prefix_slots", 0) != r["total_slots"]
+                                            for r in ranks):
+                            raise RuntimeError("runtime reset did not confirm all slots free after accounting for BaseKV: %s" % ranks)
                         return result
                     if response.status not in (409, 504):
                         raise RuntimeError("runtime reset failed (HTTP %s): %s" % (response.status, result))
@@ -553,7 +627,7 @@ def atomic_json(path, value):
     tmp.replace(path)
 
 
-async def finalize_point(point, output, label, server, process):
+async def finalize_point(point, output, label, server, process, *, reset_timeout=120):
     result = point["result"]
     if not result["valid"]:
         atomic_json(output / (label + ".json"), point)
@@ -567,8 +641,20 @@ async def finalize_point(point, output, label, server, process):
     provisional = dict(point, result=dict(result, valid=False), replay_valid=True, reset=status)
     atomic_json(checkpoint, provisional)
     try:
-        drained = await reset_runtime(server, op, process)
-        counters = drained["stats"]["per_rank"][0].get("prefix_access_before")
+        drained = await reset_runtime(server, op, process, timeout=reset_timeout)
+        worker_stats = drained["stats"]["per_rank"][0]
+        transfer_fields = ("streamed_mini_h2d_bytes", "streamed_mini_restore_h2d_bytes",
+                           "streamed_weight_h2d_bytes", "streamed_build_cold_uploads",
+                           "base_prefix_slots", "cpu_baseline_mini_h2d_bytes",
+                           "cpu_baseline_weight_h2d_bytes", "cpu_baseline_peak_mini_slots",
+                           "cpu_zero_mini_h2d_bytes", "cpu_zero_weight_h2d_bytes", "cpu_zero_peak_mini_slots",
+                           "v1cache_contiguous_allocations", "v1cache_fragmented_allocations")
+        for field, value in worker_stats.items():
+            if field in transfer_fields or field.startswith((
+                    "toppings_", "v1cache_jenga_", "v1cache_jenga1_", "v1cache_jenga2_", "layer_serial_bingxing_",
+                    "layer_serial_attentionstore_")):
+                point["runtime"][field] = value
+        counters = worker_stats.get("prefix_access_before")
         if counters is not None:
             accesses = counters["batch_unique_hits"] + counters["batch_unique_misses"]
             counters["hit_ratio"] = counters["batch_unique_hits"] / accesses if accesses else None
@@ -611,14 +697,16 @@ def suite_summary(points, args):
                 and relative <= args.plateau_tolerance):
             platform_pairs.append([previous["request_rate"], current["request_rate"]])
     confirmed = any(a[1] == b[0] for a, b in zip(platform_pairs, platform_pairs[1:]))
-    peaks = (dict(point["result"]["peak_output_window_10s"], request_rate=point["request_rate"], seed=point["seed"])
-             for point in points if point["result"]["valid"] and point["result"].get("peak_output_window_10s"))
+    window_seconds = getattr(args, "output_window_seconds", OUTPUT_WINDOW_SECONDS)
+    peak_key = f"peak_output_window_{window_seconds}s"
+    peaks = (dict(point["result"][peak_key], request_rate=point["request_rate"], seed=point["seed"])
+             for point in points if point["result"]["valid"] and point["result"].get(peak_key))
     return dict(mode=args.mode, rates=rates, plateau_pairs=platform_pairs,
-                peak_output_window_10s=max(peaks, key=lambda window: window["output_tokens"], default=None),
                 saturation_confirmed=confirmed,
                 saturation_rule="two_consecutive_plateau_pairs_and_backlogged_windows_all_seeds",
                 note=("Inspect batch/slot curves and measurement variance before claiming saturation."
-                      if confirmed else "Saturation not confirmed; extend rates or measurement time."))
+                      if confirmed else "Saturation not confirmed; extend rates or measurement time."),
+                **{peak_key: max(peaks, key=lambda window: window["output_tokens"], default=None)})
 
 
 def verify_reused_configuration(reference, current):
@@ -654,6 +742,12 @@ async def run_suite(args):
         raise FileExistsError("output already contains a run; choose a new --output-dir")
     prepared_traces = {(rate, seed): trace_for(args, rate, seed)
                        for rate in args.request_rates for seed in args.seeds}
+    launch_checks = {}
+    release_timeout = os.environ.get("SLORA_BENCHMARK_GPU_RELEASE_TIMEOUT")
+    if release_timeout is not None:
+        launch_checks["gpu_release_check"] = await wait_for_gpu_release(
+            os.environ.get("CUDA_VISIBLE_DEVICES", ""), int(release_timeout),
+            int(os.environ["SLORA_BENCHMARK_GPU_IDLE_MAX_MIB"]))
     for port in (args.port, args.nccl_port, *range(args.internal_port_start, args.internal_port_start + 4)):
         with socket.socket() as sock:
             if sock.connect_ex(("127.0.0.1", port)) == 0:
@@ -671,6 +765,7 @@ async def run_suite(args):
     write_json(manifest_path, dict(config={key: str(value) if isinstance(value, Path) else value
                                          for key, value in vars(args).items()},
                                    prefix_source=("ordinary_lora_prefill" if args.mode in PREFILL_BUILD_MODES
+                                                  else "attentionstore_dram" if args.mode in ATTENTIONSTORE_MODES
                                                   else "bounded_host_kv_replay" if args.cpu_prefix_pool_gb is not None
                                                   else "prefilled_host_kv" if args.mode in CPU_MODES
                                                   else "mini_kv_reconstruction"),
@@ -686,8 +781,17 @@ async def run_suite(args):
                                                     "slora/common/prefix_indices.py",
                                                     "slora/common/full_reprefill.py",
                                                     "slora/common/prefix_source_cache.py",
+                                                    *(("slora/common/attentionstore.py",) if args.mode in ATTENTIONSTORE_MODES else ()),
+                                                    *(("slora/common/layer_serial_attentionstore.py",)
+                                                      if args.mode == LAYER_SERIAL_ATTENTIONSTORE else ()),
                                                     "slora/common/full_reconstruct.py",
+                                                    "slora/common/prefix_modes.py",
+                                                    "slora/common/cpu_baseline.py",
+                                                    "slora/common/toppings.py",
+                                                    "slora/common/mem_allocator.py",
+                                                    "slora/server/router/online_req_queue.py",
                                                     "slora/common/lowra_layer_runtime.py",
+                                                    "slora/common/lowra_key_rope.py",
                                                     "slora/common/lowra_reconstruct_kv.py",
                                                     "slora/common/lowra_reconstruct.py",
                                                     "slora/common/lowra_reconstruct_bounded.py",
@@ -700,6 +804,9 @@ async def run_suite(args):
                                                     "slora/server/router/manager.py",
                                                     "slora/server/router/model_infer/model_rpc.py",
                                                     "slora/server/router/lowra_fifo_req_queue.py",
+                                                    "slora/common/streamed_reconstruct.py",
+                                                    "slora/models/peft/layer_weights/lora_layer_weight.py",
+                                                    "slora/server/router/model_infer/infer_adapter.py",
                                                     "slora/server/router/full_reprefill_req_queue.py",
                                                     "benchmarks/lowra_saturation_exp.py",
                                                     "benchmarks/lmsys_maf_trace.py",
@@ -707,15 +814,19 @@ async def run_suite(args):
                                                     "slora/common/startup_memory_profile.py",
                                                     "slora/common/benchmark_gpu.py",
                                                     "benchmarks/saturation_cycles.py")},
-                                   gpu_before=gpu.stdout, gpu_query_error=gpu.stderr))
+                                   gpu_before=gpu.stdout, gpu_query_error=gpu.stderr, **launch_checks))
     reuse_manifest = os.environ.get("SLORA_BENCHMARK_REUSE_MANIFEST")
     if reuse_manifest:
         verify_reused_configuration(json.loads(Path(reuse_manifest).read_text()), json.loads(manifest_path.read_text()))
     points = []
+    window_seconds = args.output_window_seconds
+    peak_key = f"peak_output_window_{window_seconds}s"
     server = "http://127.0.0.1:%s" % args.port
     with (output / "server.log").open("w") as log:
+        server_env = dict(os.environ, PYTHONUNBUFFERED="1",
+                          SLORA_BENCHMARK_FINAL_RESET_TIMEOUT=str(args.final_reset_timeout))
         process = subprocess.Popen(command, cwd=ROOT, stdout=log, stderr=subprocess.STDOUT,
-                                   start_new_session=True, env=dict(os.environ, PYTHONUNBUFFERED="1"))
+                                   start_new_session=True, env=server_env)
         try:
             connector = aiohttp.TCPConnector(limit=0)
             async with aiohttp.ClientSession(connector=connector, trust_env=False) as session:
@@ -753,10 +864,12 @@ async def run_suite(args):
                             trace_path=str(trace_path), trace_sha256=trace_hash, requests=requests))
                         print("Starting %s: %s requests, trace=%s" % (label, len(requests), trace_hash), flush=True)
                         output_counts = Counter()
+                        tpot = MeanTPOT()
                         origin = time.monotonic()
                         results = await replay(session, server, requests, args,
-                                               output / (label + "_requests.jsonl"), origin, output_counts)
+                                               output / (label + "_requests.jsonl"), origin, output_counts, tpot)
                         result = summarize(results, args)
+                        result.update(tpot.summary())
                         if len(results) != len(requests):
                             result["valid"] = False
                         # Ensure the final peak/cache snapshot is captured before reset.
@@ -779,8 +892,11 @@ async def run_suite(args):
                         if runtime["samples"] == 0:
                             result["valid"] = False
                             result["invalid_reason"] = "no runtime snapshots in measurement window"
-                        result.update(output_window_metrics(output_counts, result["benchmark_time"], result["valid"]))
-                        point = dict(mode=args.mode, retain_layers=args.retain_layers,
+                        result.update(output_window_metrics(output_counts, result["benchmark_time"],
+                                                            result["valid"], window_seconds))
+                        point = dict(mode=args.mode, full_reconstruct_layout=getattr(args, "full_reconstruct_layout", "resident"),
+                                     streamed_kv_b_first=args.streamed_kv_b_first,
+                                     retain_layers=args.retain_layers,
                                      retain_top_k=args.retain_top_k,
                                      pin_hot_adapters=args.pin_hot_adapters,
                                      request_rate=rate, seed=seed,
@@ -788,18 +904,20 @@ async def run_suite(args):
                                      adapter_counts=dict(Counter(req["adapter_dir"] for req in requests)),
                                      benchmark_origin_monotonic=origin, result=result, runtime=runtime,
                                      preemption=preemption)
-                        await finalize_point(point, output, label, server, process)
+                        await finalize_point(point, output, label, server, process,
+                                             reset_timeout=args.final_reset_timeout)
                         points.append(point)
                         write_json(output / "summary.json", suite_summary(points, args))
                         print("%s: steady=%.6f req/s total=%.6f req/s valid=%s backlog=%s" %
                               (label, result["completed_req_per_s_steady"], result["completed_req_per_s_total"],
                                result["valid"], runtime.get("backlogged_window")), flush=True)
-                        peak = result["peak_output_window_10s"]
+                        peak = result[peak_key]
                         if peak is not None:
-                            print(f"{label} peak 10 s output throughput {peak['output_tokens_per_s']:.2f} tok/s "
+                            print(f"{label} peak {window_seconds} s output throughput "
+                                  f"{peak['output_tokens_per_s']:.2f} tok/s "
                                   f"from {peak['start']:g} to {peak['end']:g} s", flush=True)
                         else:
-                            print(f"{label} has no eligible 10 s output window", flush=True)
+                            print(f"{label} has no eligible {window_seconds} s output window", flush=True)
                         print("Preemption diagnostics: %s" % json.dumps(preemption), flush=True)
                         if args.measure_saturation:
                             print("Saturation cycles: %s" % json.dumps(result["saturation"]), flush=True)
@@ -818,8 +936,11 @@ def parse_args():
                         help="Send identical prefix+query HTTP inputs even for MiniKV modes.")
     parser.add_argument("--reuse-next-reconstructed", action="store_true")
     parser.add_argument("--cpu-prefix-pool-gb", type=int,
-                        help="Dummy fixed-output replay only: cap host KV payload in decimal GB.")
+                        help="Cap physical host prefix KV in decimal GB. AttentionStore sizes its bank "
+                             "automatically by default. Impress also supports a real base with dummy "
+                             "adapters in fixed-output replay.")
     add_impress_read_argument(parser)
+    add_full_reconstruct_layout_argument(parser)
     parser.add_argument("--retain-layers", type=int, default=0,
                         help="First K prefix layers retained per active adapter in minikv-layer_retained.")
     parser.add_argument("--reconstruction-kernel", choices=("auto", "bounded"), default="auto")
@@ -865,6 +986,9 @@ def parse_args():
     parser.add_argument("--startup-timeout", type=float, default=900)
     parser.add_argument("--request-timeout", type=float, default=1800)
     parser.add_argument("--drain-timeout", type=float, default=1800)
+    parser.add_argument("--final-reset-timeout", type=float,
+                        help="Seconds to confirm the final reset. Defaults to 1800 during streamed "
+                             "Nsight capture and 120 for ordinary replays.")
     parser.add_argument("--preflight-requests", type=int, default=8)
     parser.add_argument("--measure-saturation", action="store_true",
                         help="Measure complete backlogged cycles, independent of the short steady window.")
@@ -873,7 +997,10 @@ def parse_args():
     parser.add_argument("--saturation-min-seconds", type=float, default=300)
     parser.add_argument("--saturation-tolerance", type=float, default=0.1)
     parser.add_argument("--stats-interval", type=float, default=1)
-    parser.add_argument("--bin-seconds", type=float, default=10)
+    parser.add_argument("--bin-seconds", type=float, default=10,
+                        help="Completion-throughput window in seconds.")
+    parser.add_argument("--output-window-seconds", type=int, default=OUTPUT_WINDOW_SECONDS,
+                        help="Streaming output-throughput window in seconds, from replay start through drain.")
     parser.add_argument("--plateau-tolerance", type=float, default=0.05)
     parser.add_argument("--trace-dir", type=Path, default=ROOT / "benchmarks/results/lowra_saturation/traces")
     parser.add_argument("--workload-trace", type=Path,
@@ -884,17 +1011,38 @@ def parse_args():
                         help="Require this LMSYS sampling seed in the frozen workload trace.")
     parser.add_argument("--output-dir", type=Path, required=True)
     parser.add_argument("--dummy", action="store_true")
+    parser.add_argument("--dummy-adapters", action="store_true", help="Use generated LoRA weights with the local base checkpoint.")
+    parser.add_argument("--maf-mapping", choices=MAF_MAPPINGS, help="Require this MAF mapping in the frozen trace.")
     add_space_plan_arguments(parser)
     args = parser.parse_args()
+    if (args.full_reconstruct_layout in B_FIRST_LAYOUTS or
+            (args.full_reconstruct_layout == "streamed" and os.environ.get("SLORA_STREAMED_KV_B_FIRST") == "1")):
+        args.streamed_kv_b_first = True
+    if args.streamed_kv_b_first and args.full_reconstruct_layout not in STREAMED_RECONSTRUCT_LAYOUTS:
+        parser.error("--streamed-kv-b-first requires a streamed full reconstruction layout")
+    if args.final_reset_timeout is None:
+        # cudaProfilerStop can spend several minutes flushing a long GPU capture
+        # after the last request and before the worker acknowledges the reset.
+        profile_io = ((args.full_reconstruct_layout in STREAMED_RECONSTRUCT_LAYOUTS or args.mode == LAYER_SERIAL_BINGXING)
+                      and os.environ.get("SLORA_STREAMED_IO_NVTX") == "1")
+        args.final_reset_timeout = 1800 if profile_io else 120
+    if args.full_reconstruct_layout != "resident" and args.mode != FULL_RECONSTRUCT:
+        parser.error(f"--full-reconstruct-layout {args.full_reconstruct_layout} requires --mode minikv-full_reconstruct")
     if args.impress_read_percent is not None and args.mode != IMPRESS:
         parser.error("--impress-read-percent requires --mode impress")
     if args.adapter_profile and not args.workload_trace:
         parser.error("--adapter-profile requires --workload-trace")
+    if args.maf_mapping and not args.workload_trace:
+        parser.error("--maf-mapping requires --workload-trace")
     if args.data_seed is not None and (args.data_seed < 0 or not args.workload_trace):
         parser.error("--data-seed requires a frozen workload trace and a nonnegative seed")
-    if args.cpu_prefix_pool_gb is not None and (
-            args.cpu_prefix_pool_gb <= 0 or args.mode not in CPU_MODES or not args.dummy or args.generation_mode != "trace"):
-        parser.error("--cpu-prefix-pool-gb requires a positive cap, a CPU prefix mode, --dummy and --generation-mode trace")
+    if args.cpu_prefix_pool_gb is not None:
+        if args.cpu_prefix_pool_gb <= 0 or args.mode not in HOST_PREFIX_MODES:
+            parser.error("--cpu-prefix-pool-gb requires a positive cap and a CPU prefix mode")
+        dummy_replay = args.dummy or (args.mode == IMPRESS and args.dummy_adapters)
+        if args.mode not in ATTENTIONSTORE_MODES and (not dummy_replay or args.generation_mode != "trace"):
+            parser.error("--cpu-prefix-pool-gb outside attentionstore requires fixed-output dummy replay "
+                         "or impress with --dummy-adapters --generation-mode trace")
     if args.reuse_next_reconstructed and (args.mode != FULL_RECONSTRUCT or args.pin_hot_adapters
                                           or args.scheduler != "online"):
         parser.error("--reuse-next-reconstructed requires online, unpinned minikv-full_reconstruct")
@@ -919,7 +1067,7 @@ def parse_args():
             args.reconstruction_kernel != "bounded" or args.reconstruction_workers <= 0):
         parser.error("reconstruction-workers requires bounded and a positive integer")
     args.adapter_base = args.adapter_base or ["dummy-lora-7b-rank-16"]
-    serial = args.mode == LAYER_SERIAL
+    serial = args.mode in (LAYER_SERIAL, LAYER_SERIAL_BINGXING, LAYER_SERIAL_ATTENTIONSTORE)
     ports = (8002, 28767, 14000) if args.mode == FULL_RECONSTRUCT else (
         (8001, 28766, 13000) if serial else (8000, 28765, 12000))
     if args.mode == LAYER_RETAINED:
@@ -956,7 +1104,7 @@ def parse_args():
             if args.adapter_profile != "maf":
                 from slora.models.peft.lora_adapter import get_lora_config
                 dirs = adapter_dirs_for_run(args)
-                ranks = [get_lora_config(d, args.dummy)[0]["r"] for d in dirs]
+                ranks = [get_lora_config(d, args.dummy or args.dummy_adapters)[0]["r"] for d in dirs]
                 if ranks != trace[args.adapter_profile]["adapter_ranks"]:
                     raise ValueError("server adapter ranks disagree with the frozen %s trace" % args.adapter_profile)
                 args.workload_kind = "lmsys_%s_poisson" % args.adapter_profile.replace("-", "_")
@@ -986,7 +1134,7 @@ def parse_args():
         if args.workload_trace:
             from slora.models.peft.lora_adapter import get_lora_config
             dirs = adapter_dirs_for_run(args)
-            ranks = [get_lora_config(d, args.dummy)[0]["r"] for d in dirs]
+            ranks = [get_lora_config(d, args.dummy or args.dummy_adapters)[0]["r"] for d in dirs]
             for req in trace["requests"]:
                 idx = req["adapter_index"]
                 prefixes = len(set(args.fixed_hot_indices) | {idx})
@@ -1000,7 +1148,8 @@ def parse_args():
         args.running_max_req_size = args.num_token
     positive = (args.num_adapters, args.prefix_len, args.query_len, args.output_len, args.num_token,
                 args.running_max_req_size, args.duration, args.cv, args.stats_interval,
-                args.bin_seconds, args.startup_timeout, args.request_timeout, args.drain_timeout,
+                args.bin_seconds, args.output_window_seconds, args.startup_timeout, args.request_timeout,
+                args.drain_timeout, args.final_reset_timeout,
                 args.max_context_len, args.batch_max_tokens)
     floats = (*positive, args.warmup, args.steady_end, args.alpha, args.plateau_tolerance,
               *args.request_rates)
@@ -1016,7 +1165,10 @@ def parse_args():
         parser.error("completion measurement requires 0 <= warmup < steady-end")
     if not args.workload_trace and args.prefix_len + args.query_len + args.output_len > args.max_context_len:
         parser.error("prefix + query + output exceeds max-context-len")
-    if args.scheduler != "online" and args.batch_max_tokens < args.max_context_len:
+    if args.scheduler != "online" and args.mode == LAYER_SERIAL_ATTENTIONSTORE:
+        if args.batch_max_tokens < args.max_context_len - args.prefix_len:
+            parser.error("batch-max-tokens must cover the maximum private sequence length")
+    elif args.scheduler != "online" and args.batch_max_tokens < args.max_context_len:
         parser.error("batch-max-tokens must be at least max-context-len")
     if min(args.request_rates) <= 0 or len(set(args.request_rates)) != len(args.request_rates):
         parser.error("request-rates must be positive and unique")

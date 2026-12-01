@@ -1,13 +1,17 @@
 import zmq
 import zmq.asyncio
 import asyncio
+import os
 import time
 import uvloop
 from typing import Union
 
 asyncio.set_event_loop_policy(uvloop.EventLoopPolicy())
 from ..tokenizer import get_tokenizer
-from slora.common.prefix_modes import CPU_MODES, FULL_REPREFILL_MODES, FULL_REPREFILL, FULL_RECONSTRUCT, normalize_prefix_mode
+from slora.common.prefix_modes import (
+    FULL_PROMPT_MODES, FULL_REPREFILL, FULL_RECONSTRUCT, HOST_PREFIX_MODES, LAYER_SERIAL_ATTENTIONSTORE,
+    normalize_prefix_mode,
+)
 from ..io_struct import BatchStrOut, AbortReq, BatchAbortReq, LowRAResetReq, LowRAResetAck
 
 
@@ -44,6 +48,8 @@ class HttpServerManager:
 
         self.req_id_to_out_inf = {}  # value type (out_str, metadata, finished, event)
         self.reset_operations = {}
+        retry_window = float(os.environ.get("SLORA_BENCHMARK_FINAL_RESET_TIMEOUT", 120))
+        self.reset_result_ttl = max(300, retry_window + 60)
 
         self.total_token_num = total_token_num
         self.scheduler = scheduler
@@ -52,8 +58,9 @@ class HttpServerManager:
         self.enable_lowra = enable_lowra
         self.lowra_shared_prefix_len = lowra_shared_prefix_len
         prefix_mode = normalize_prefix_mode(lowra_prefix_mode)
-        self.full_reprefill = prefix_mode in FULL_REPREFILL_MODES
-        self.cpu_prefix_ids = ((cpu_prefix_token_id,) * lowra_shared_prefix_len if prefix_mode in CPU_MODES else None)
+        self.full_reprefill = prefix_mode in FULL_PROMPT_MODES
+        self.layer_serial_attentionstore = prefix_mode == LAYER_SERIAL_ATTENTIONSTORE
+        self.cpu_prefix_ids = ((cpu_prefix_token_id,) * lowra_shared_prefix_len if prefix_mode in HOST_PREFIX_MODES else None)
         self.full_reconstruct = prefix_mode == FULL_RECONSTRUCT
         self.shared_prefix_ids = None
 
@@ -134,7 +141,9 @@ class HttpServerManager:
             raise ValueError(
                 f"the req token total len is too long > max_req_total_len:{self.max_req_total_len}"
             )
-        if getattr(self, "scheduler", "slora") != "online" and req_total_len + 1 > self.total_token_num:
+        pool_tokens = (prompt_tokens + sampling_params.max_new_tokens
+                       if getattr(self, "layer_serial_attentionstore", False) else req_total_len)
+        if getattr(self, "scheduler", "slora") != "online" and pool_tokens + 1 > self.total_token_num:
             raise ValueError(
                 f"the req token total len + 1 is too long > max_total_token_num:{self.total_token_num}"
             )
@@ -179,28 +188,31 @@ class HttpServerManager:
         return
 
     async def reset_lowra_runtime(self, request_id):
-        # Retain the pre-reset snapshot longer than the benchmark's 120s retry
-        # window. An HTTP timeout/cancellation must not cancel the operation.
+        # Pending resets have no expiry. A slow profiler flush can outlive
+        # multiple HTTP waiters, which must all receive the same snapshot.
         now = time.monotonic()
         for key, (expires, _) in list(self.reset_operations.items()):
-            if expires <= now:
+            if expires is not None and expires <= now:
                 del self.reset_operations[key]
         if request_id not in self.reset_operations:
             if len(self.reset_operations) >= 128:
                 return 503, {"ok": False, "message": "Too many recent reset operations", "stats": {}}
             result = asyncio.get_running_loop().create_future()
-            self.reset_operations[request_id] = (now + 300, result)
-            try:
-                await asyncio.shield(self.send_to_router.send_pyobj(LowRAResetReq(request_id)))
-            except Exception as exc:
-                if not result.done():
-                    result.set_result((500, {"ok": False, "message": repr(exc), "stats": {}}))
+            self.reset_operations[request_id] = (None, result)
+            await asyncio.shield(self._send_reset(request_id, result))
         else:
             _, result = self.reset_operations[request_id]
         try:
             return await asyncio.wait_for(asyncio.shield(result), timeout=60)
         except asyncio.TimeoutError:
             return 504, {"ok": False, "message": "Still waiting for LowRA runtime reset", "stats": {}}
+
+    async def _send_reset(self, request_id, result):
+        try:
+            await self.send_to_router.send_pyobj(LowRAResetReq(request_id))
+        except Exception as exc:
+            if not result.done():
+                self._finish_reset(LowRAResetAck(request_id, False, repr(exc)))
 
     def _finish_reset(self, ack):
         operation = self.reset_operations.get(ack.req_id)
@@ -213,6 +225,8 @@ class HttpServerManager:
         busy = not ack.ok and "running_batch_size" in ack.stats
         if busy:
             del self.reset_operations[ack.req_id]
+        else:
+            self.reset_operations[ack.req_id] = (time.monotonic() + self.reset_result_ttl, operation[1])
         status = 200 if ack.ok else (409 if busy else 500)
         operation[1].set_result((status, {"ok": ack.ok, "message": ack.message, "stats": ack.stats}))
 

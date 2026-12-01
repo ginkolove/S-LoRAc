@@ -5,13 +5,14 @@ import torch.nn as nn
 
 class LoraLayerWeight:
     def __init__(self, layer_num, tp_rank, world_size, lora_config, network_config, data_type=torch.float16,
-                 no_lora_swap=False, prefetch_stream=None):
+                 no_lora_swap=False, prefetch_stream=None, v1cache_packed=False):
         self.layer_num_ = layer_num
         self.tp_rank_ = tp_rank
         self.world_size_ = world_size
         self.data_type_ = data_type
         self.lora_config = lora_config
         self.network_config = network_config
+        self.v1cache_packed = v1cache_packed
 
         # lora params
         self.q_lora_A = None
@@ -33,7 +34,7 @@ class LoraLayerWeight:
         return torch.from_numpy(np.fromfile(path, dtype=numpy_type)).to(torch_type)
 
 
-    def load_dummy_weights(self, swap):
+    def load_dummy_weights(self, swap, packed_host=None):
         n_embed = self.network_config["hidden_size"]
         split_n_embed = n_embed // self.world_size_
         rank = self.lora_config["r"]
@@ -80,18 +81,7 @@ class LoraLayerWeight:
                                             dtype=self.data_type_, device="cuda").transpose(0, 1).contiguous() * 2 - 1) * 1e-3).to("cpu")
             self.o_lora_B = None
 
-            num_head = self.network_config["num_attention_heads"]
-            self.w_combined_home = torch.concat(
-                [self.q_lora_A_home.T.reshape(rank, num_head, -1),
-                 self.k_lora_A_home.T.reshape(rank, num_head, -1),
-                 self.v_lora_A_home.T.reshape(rank, num_head, -1),
-                 self.o_lora_A_home.T.reshape(rank, num_head, -1),
-                 self.q_lora_B_home.T.reshape(rank, num_head, -1),
-                 self.k_lora_B_home.T.reshape(rank, num_head, -1),
-                 self.v_lora_B_home.T.reshape(rank, num_head, -1),
-                 self.o_lora_B_home.T.reshape(rank, num_head, -1)]).pin_memory()
-            self.w_combined_home = self.w_combined_home.reshape(2, 4 * rank, num_head, -1)
-            self.w_combined = None
+            self._pack_host_weights(packed_host)
         return
  
 
@@ -210,21 +200,25 @@ class LoraLayerWeight:
             self.o_lora_B_home = self.o_lora_B_home.transpose(0, 1).contiguous().to(self.data_type_).pin_memory()
             self.o_lora_B = None
         
-        rank = self.lora_config["r"]
-        num_head = self.network_config["num_attention_heads"]
-        self.w_combined_home = torch.concat(
-            [self.q_lora_A_home.T.reshape(rank, num_head, -1),
-                self.k_lora_A_home.T.reshape(rank, num_head, -1),
-                self.v_lora_A_home.T.reshape(rank, num_head, -1),
-                self.o_lora_A_home.T.reshape(rank, num_head, -1),
-                self.q_lora_B_home.T.reshape(rank, num_head, -1),
-                self.k_lora_B_home.T.reshape(rank, num_head, -1),
-                self.v_lora_B_home.T.reshape(rank, num_head, -1),
-                self.o_lora_B_home.T.reshape(rank, num_head, -1)]).pin_memory()
-        self.w_combined_home = self.w_combined_home.reshape(2, 4 * rank, num_head, -1)
-        self.w_combined = None
+        self._pack_host_weights()
 
-        return
+    def _pack_host_weights(self, packed_host=None):
+        rank = self.lora_config["r"]
+        heads = self.network_config["num_attention_heads"]
+        projections = "kvqo" if self.v1cache_packed else "qkvo"
+        names = [f"{proj}_lora_{side}_home" for side in ("A", "B") for proj in projections]
+        parts = [getattr(self, name).T.reshape(rank, heads, -1) for name in names]
+        if packed_host is None:
+            self.w_combined_home = torch.cat(parts).view(2, 4 * rank, heads, -1).pin_memory()
+        else:
+            rows = packed_host.view(8 * rank, heads, -1)
+            torch.cat(parts, out=rows)
+            self.w_combined_home = packed_host
+            # Preserve each projection's original indexing using the same pinned storage as DMA.
+            for name, block in zip(names, rows.split(rank)):
+                height, width = getattr(self, name).shape
+                setattr(self, name, block.view(width, height).T)
+        self.w_combined = None
 
 
     def load_to_gpu(self, prefetch=False, bmm=False):

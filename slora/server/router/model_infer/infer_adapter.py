@@ -1,10 +1,13 @@
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import numpy as np
 import torch
 from typing import List, Dict, Any
 import time
 
 from slora.common.mem_allocator import MemoryAllocator
+from slora.common.prefix_modes import (
+    LAYER_SERIAL_BINGXING, PACKED_V1CACHE_LAYOUTS, TOPPINGS_LAYOUTS, V1CACHE_LAYOUTS, mini_kv_slots,
+)
 from slora.utils.infer_utils import calculate_time, mark_start, mark_end
 
 
@@ -24,7 +27,7 @@ class InferAdapter:
     prefetch_stream: Any
 
     @classmethod
-    def init(cls, mem_manager, prefetch_stream):
+    def init(cls, mem_manager, prefetch_stream, **options):
         return cls(
             adapter_dirs=[],
             a_loc=torch.empty(0, dtype=torch.long, device="cuda"),
@@ -36,6 +39,7 @@ class InferAdapter:
             prefetch_tag={},
             cur_tag=0,
             prefetch_stream=prefetch_stream,
+            **options,
         )
 
 
@@ -113,74 +117,52 @@ class InferAdapter:
             print(f"prefetch {len(new_adapters)} adapters, "
                   f"{len(self.adapter_dirs) + len(new_adapters)} in total")
         else:
-            new_adapters = []
-            tot_size = 0
-            # mark_start("load scan")
-            for adapter in adapters:
-                if adapter is not None and adapter.lora_dir not in self.idx_map:
-                    new_adapters.append(adapter)
-                    tot_size += adapter.r * 4
-            # mark_end("load scan")
+            new_adapters = [adapter for adapter in adapters
+                            if adapter is not None and adapter.lora_dir not in self.idx_map]
             print(f"load {len(new_adapters)} adapters, {len(self.adapter_dirs) + len(new_adapters)} in total")
 
-        new_loc = self.mem_manager.alloc(tot_size)
-        # assert len(new_loc) == tot_size
-        start_offset = self.a_start.shape[0]
-        self.a_start = torch.cat((self.a_start, torch.empty(len(new_adapters,), dtype=torch.long, device="cuda")))
-        len_offset = self.a_len.shape[0]
-        self.a_len = torch.cat((self.a_len, torch.empty(len(new_adapters,), dtype=torch.long, device="cuda")))
-        loc_offset = self.a_loc.shape[0]
-        self.a_loc = torch.cat((self.a_loc, torch.empty(tot_size, dtype=torch.long, device="cuda")))
+        locations = self.reserve_adapter_slots(new_adapters)
+        stream = self.prefetch_stream if prefetch else None
+        if stream is not None:
+            stream.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(stream):
+            for adapter, loc in zip(new_adapters, locations):
+                if stream is not None:
+                    loc.record_stream(stream)
+                self.load_lora_A(adapter, loc, prefetch)
+                self.load_lora_B(adapter, loc, prefetch)
 
-        cum_loc = 0
-        cum_loc_list = []
-        for i, new_adapter in enumerate(new_adapters):
-            cum_loc_list.append(cum_loc)
-            self.idx_map[new_adapter.lora_dir] = len(self.adapter_dirs)
-            self.adapter_dirs.append(new_adapter.lora_dir)
-            self.a_start[start_offset + i] = loc_offset + cum_loc
-            self.a_len[len_offset + i] = new_adapter.r * 4
-            self.a_loc[loc_offset + cum_loc: loc_offset + cum_loc + new_adapter.r * 4] = (
-                    new_loc[cum_loc: cum_loc + new_adapter.r * 4])
-            cum_loc += new_adapter.r * 4
-        self.a_scaling = torch.cat((self.a_scaling, torch.tensor([adapter.scaling for adapter in new_adapters], dtype=torch.float16, device="cuda")))
+    def reserve_adapter_slots(self, new_adapters):
+        """Install the paging map before either eager or layer-streamed weight copies."""
+        if not new_adapters:
+            return []
+        lengths = [4 * adapter.r for adapter in new_adapters]
+        new_loc = self.mem_manager.alloc(sum(lengths))
+        if new_loc is None:
+            raise RuntimeError("not enough paging slots for adapter weights")
+        try:
+            locations = new_loc.split(lengths)
+            self._install_adapter_slots(new_adapters, lengths, [new_loc])
+        except Exception:
+            self.mem_manager.free(new_loc)
+            raise
+        return locations
 
-        #if prefetch:
-        #    torch.cuda.synchronize()
-        #    tic1 = time.time()
-
-        if prefetch:
-            with torch.cuda.stream(self.prefetch_stream):
-                new_loc = new_loc.clone()
-                for i, new_adapter in enumerate(new_adapters):
-                    #self.idx_map[new_adapter.lora_dir] = len(self.adapter_dirs)
-                    #self.adapter_dirs.append(new_adapter.lora_dir)
-                    #self.a_start[start_offset + i] = loc_offset + cum_loc
-                    #self.a_len[len_offset + i] = new_adapter.r * 4
-
-                    cum_loc = cum_loc_list[i]
-                    self.load_lora_A(new_adapter, new_loc[cum_loc: cum_loc + new_adapter.r * 4], prefetch)
-                    self.load_lora_B(new_adapter, new_loc[cum_loc: cum_loc + new_adapter.r * 4], prefetch)
-
-                    #self.load_lora_A(new_adapter, None, prefetch)
-                    #self.load_lora_B(new_adapter, None, prefetch)
-        else:
-            for i, new_adapter in enumerate(new_adapters):
-                cum_loc = cum_loc_list[i]
-                self.load_lora_A(new_adapter, new_loc[cum_loc: cum_loc + new_adapter.r * 4], prefetch)
-                self.load_lora_B(new_adapter, new_loc[cum_loc: cum_loc + new_adapter.r * 4], prefetch)
-
-            #if prefetch:
-        #    tic2 = time.time()
-        #    torch.cuda.synchronize()
-        #    tic3 = time.time()
-        #    print("launch time", tic2 - tic1, flush=True)
-        #    print("total time", tic3 - tic1, flush=True)
-        # mark_end(func_name)
-        # print(f"current adapters on batch (loaded {len(new_adapters)})",
-        #       len(self.adapter_dirs), self.adapter_dirs)
-        # print(self.mem_manager.can_use_mem_size_suffix // 4 / 32)
-    
+    def _install_adapter_slots(self, new_adapters, lengths, logical_locations):
+        starts = []
+        offset = self.a_loc.numel()
+        for length in lengths:
+            starts.append(offset)
+            offset += length
+        a_start = torch.cat((self.a_start, self.a_start.new_tensor(starts)))
+        a_len = torch.cat((self.a_len, self.a_len.new_tensor(lengths)))
+        a_loc = torch.cat([self.a_loc, *logical_locations])
+        a_scaling = torch.cat((self.a_scaling, self.a_scaling.new_tensor(
+            [adapter.scaling for adapter in new_adapters])))
+        directories = self.adapter_dirs + [a.lora_dir for a in new_adapters]
+        idx_map = {directory: index for index, directory in enumerate(directories)}
+        self.a_start, self.a_len, self.a_loc, self.a_scaling = a_start, a_len, a_loc, a_scaling
+        self.adapter_dirs, self.idx_map = directories, idx_map
 
     # @calculate_time(show=True, min_cost_ms=0)
     def offload_adapters(self, reserve_adapter_dirs):
@@ -252,6 +234,98 @@ class InferAdapter:
         # print(f"current adapters on batch (offloaded {len(remove_ind)})",
         #       len(self.adapter_dirs), self.adapter_dirs)
         # print(self.mem_manager.can_use_mem_size_suffix // 4 / 32)
+
+
+@dataclass
+class StreamedInferAdapter(InferAdapter):
+    # Entries remain pending until all layers are visible to query prefill.
+    pending_weights: Dict = field(default_factory=dict)
+    layout: str = "streamed"
+    contiguous_allocations: int = 0
+    fragmented_allocations: int = 0
+    host_adapters: Dict = field(default_factory=dict)
+
+    def reserve_adapter_slots(self, new_adapters):
+        if self.layout not in V1CACHE_LAYOUTS or not new_adapters:
+            return super().reserve_adapter_slots(new_adapters)
+
+        lengths = [4 * adapter.r for adapter in new_adapters]
+        physical_locations, logical_locations = [], []
+        contiguous_count = 0
+        try:
+            for length in lengths:
+                contiguous = self.mem_manager.alloc_contiguous(length)
+                if contiguous is None:
+                    pages = self.mem_manager.alloc(length)
+                    if pages is None:
+                        raise RuntimeError("not enough paging slots for adapter weights")
+                else:
+                    pages = contiguous[0]
+                    contiguous_count += 1
+                physical_locations.append(pages)
+                if self.layout in PACKED_V1CACHE_LAYOUTS:
+                    # The DMA reads K,V,Q,O in physical order. The kernels and eviction
+                    # keep using the same logical Q,K,V,O page table as other layouts.
+                    k, v, q, o = pages.chunk(4)
+                    logical_locations.extend((q, k, v, o))
+                else:
+                    logical_locations.append(pages)
+            self._install_adapter_slots(new_adapters, lengths, logical_locations)
+        except Exception:
+            for pages in physical_locations:
+                self.mem_manager.free(pages)
+            raise
+        self.contiguous_allocations += contiguous_count
+        self.fragmented_allocations += len(new_adapters) - contiguous_count
+        return physical_locations
+
+    def load_adapters(self, adapters, prefetch=False):
+        new = {a.lora_dir: a for a in adapters if a is not None and a.lora_dir not in self.idx_map}
+        locations = self.reserve_adapter_slots(list(new.values()))
+        self.pending_weights.update((d, (new[d], loc)) for d, loc in zip(new, locations))
+        if self.layout in TOPPINGS_LAYOUTS:
+            # A prefix miss can occur after the adapter weights have already reached the GPU.
+            self.host_adapters.update(new)
+
+    def offload_adapters(self, reserve_adapter_dirs):
+        super().offload_adapters(reserve_adapter_dirs)
+        self.pending_weights = {d: w for d, w in self.pending_weights.items() if d in self.idx_map}
+        if self.host_adapters:
+            self.host_adapters = {d: a for d, a in self.host_adapters.items() if d in self.idx_map}
+
+
+@dataclass
+class LayerSerialBingxingAdapter(StreamedInferAdapter):
+    """The active adapter owns both its weight pages and its all-layer compact MiniKV."""
+    prefix_len: int = 0
+    mini_pages: Dict = field(default_factory=dict)
+
+    def load_adapters(self, adapters, prefetch=False):
+        new = {a.lora_dir: a for a in adapters if a is not None and a.lora_dir not in self.idx_map}
+        if not new:
+            return
+        counts = [mini_kv_slots(self.prefix_len, a.r, self.mem_manager.cell_size) for a in new.values()]
+        slots = self.mem_manager.alloc(sum(counts))
+        try:
+            pages = dict(zip(new, slots.split(counts)))
+            super().load_adapters(new.values(), prefetch=prefetch)
+        except Exception:
+            self.mem_manager.free(slots)
+            raise
+        self.mini_pages.update(pages)
+
+    def offload_adapters(self, reserve_adapter_dirs):
+        super().offload_adapters(reserve_adapter_dirs)
+        for directory in self.mini_pages.keys() - self.idx_map.keys():
+            self.mem_manager.free(self.mini_pages.pop(directory))
+
+
+def create_paged_infer_adapter(pool, stream, mode, layout, prefix_len):
+    if mode == LAYER_SERIAL_BINGXING:
+        return LayerSerialBingxingAdapter.init(pool, stream, layout=layout, prefix_len=prefix_len)
+    if layout != "resident":
+        return StreamedInferAdapter.init(pool, stream, layout=layout)
+    return InferAdapter.init(pool, stream)
 
 
 import triton

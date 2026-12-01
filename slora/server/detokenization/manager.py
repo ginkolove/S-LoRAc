@@ -83,14 +83,15 @@ class DeTokenizationManager:
 
 
 def start_detokenization_process(args, detokenization_port, httpserver_port, pipe_writer, trust_remote_code):
-    try:
-        router = DeTokenizationManager(args.model_dir, args.tokenizer_mode,
-                                       detokenization_port=detokenization_port, httpserver_port=httpserver_port,
-                                       trust_remote_code=trust_remote_code, dummy=args.dummy)
-    except Exception as e:
-        pipe_writer.send(str(e))
-        raise
-    pipe_writer.send('init ok')
-    loop = asyncio.get_event_loop()
-    loop.run_until_complete(router.handle_loop())
-    return
+    async def run():
+        try:
+            manager = DeTokenizationManager(args.model_dir, args.tokenizer_mode,
+                                            detokenization_port=detokenization_port, httpserver_port=httpserver_port,
+                                            trust_remote_code=trust_remote_code, dummy=args.dummy)
+        except Exception as exc:
+            pipe_writer.send(str(exc))
+            raise
+        pipe_writer.send('init ok')
+        await manager.handle_loop()
+
+    asyncio.run(run())

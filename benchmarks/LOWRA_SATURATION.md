@@ -40,6 +40,130 @@ Only query tokens are sent for this mode, with explicit logical length metadata.
 Thus identical policies do not imply identical admitted batches: the available
 dynamic budgets differ from `full-reprefill`.
 
+### Stream MiniKV and adapter weights during full reconstruction
+
+The server, saturation runner and fixed-batch profiler accept
+`--full-reconstruct-layout streamed` with `minikv-full_reconstruct`.
+The default layout is `resident`. In the streamed layout, BaseKV and every
+adapter's first MiniKV layer stay on GPU. Later MiniKV layers use pinned host
+storage. The total GPU budget includes the first layer and up to two staging
+buffers sized for the ranks that can participate in one full-prefix build.
+
+Cold adapters reserve their final paging slots at admission. Reconstruction
+starts after the first layer's K/V LoRA-B weights arrive. A separate CUDA
+stream copies the next MiniKV layer and its required B weights, then uses
+available transfer time for the remaining weights in query-layer order. A
+prefix hit with cold weights still loads the adapter before query prefill.
+Completed replays record exact MiniKV and weight H2D byte counts in
+`runtime.streamed_mini_h2d_bytes` and `runtime.streamed_weight_h2d_bytes`.
+The fixed-batch profiler starts each streamed round with cold weights, including
+after warmup, and reports both byte counts per round. Use `--nonzero-prefix`
+for numerical comparisons.
+
+Add `--streamed-kv-b-first` to select the early-prefetch schedule. On a cold
+prefix and adapter, layer 0 waits for its `B_K` and `B_V` upload. As soon as
+the compute stream submits layer 0's K reconstruction, the copy stream queues
+layer 1's K/V B weights and then its MiniKV. This repeats for each pair of
+layers. A readiness event after both uploads lets the next reconstruction
+start while query weights are still in flight. The scheduler uses measured
+spare transfer time for the four A projections and the Q/O B projections,
+then finishes any remaining weights before query prefill.
+
+Set `SLORA_STREAMED_KV_B_FIRST=1` when using the shell launchers to enable
+this order for streamed runs. In `io` mode, `io_overlap.json` also breaks
+LoRA H2D down into `layer0_b`, `next_b` and `query_weights`. The coverage
+percentage uses device copy time intersected with prefix reconstruction kernels.
+
+`--full-reconstruct-layout v1cache` enables B-first prefetch and tries to
+allocate one contiguous run of `4 * rank` slots per cold adapter. A fragmented
+allocation uses the same unified pool. Both host weight planes use physical
+K/V/Q/O order. The kernels look up logical Q/K/V/O rows through the adapter
+page table. Each contiguous cold adapter can upload the next K/V B weights
+in one copy, and a full layer of remaining weights in two budgeted copies.
+MiniKV uses its own per-layer copy and two reusable buffers.
+`v1cache-contiguous` tests contiguous allocation with the original packing.
+
+`resident-pingpong` and `v1cache-pingpong` reserve two MiniKV banks, each
+large enough for one layer of every adapter. Bank A starts with layer 0.
+Each miss overwrites only its own slices, alternating A and B by layer.
+The first transfer loads layer 0 K/V B. Each reconstruction then prefetches
+the next layer's K/V B, MiniKV and remaining weights, in that order. The last
+layer transfers the remaining layer 0 weights and restores layer 0 MiniKV.
+The two layouts use the original Q/K/V/O and V1cache K/V/Q/O weight packing
+and page allocation policies respectively.
+
+For 13B, a 10,000-token prefix, 128 rank-64 adapters and a 60-second 4 req/s
+Poisson replay, run the following from the repository root. Both GPUs replay
+the same LMSYS/MAF top-128 trace. GPU 0 runs V1cache and GPU 1 the original
+weight layout. The launcher checks the request counts, trace hashes and
+layer-0 restore bytes after both queues drain.
+
+```bash
+RUN=$(mktemp -d "$PWD/benchmarks/results/pingpong_13b_r64.XXXXXXXX")
+bash benchmarks/run_streamed_io_7b.sh pingpong-pair "$RUN"
+```
+
+To measure H2D overlap, replay each layout with `pingpong-io` in the same run
+directory after the pair finishes. The per-layout `io_overlap.json` reports
+`mini` including layer-0 restores, `mini_restore` for restores alone,
+`next_b` and `query_weights`. The next-layer readiness count excludes restores.
+
+```bash
+SLORA_STREAMED_LAYOUT=v1cache-pingpong bash benchmarks/run_streamed_io_7b.sh pingpong-io "$RUN" 128 64 13b 0 60
+SLORA_STREAMED_LAYOUT=resident-pingpong bash benchmarks/run_streamed_io_7b.sh pingpong-io "$RUN" 128 64 13b 1 60
+```
+
+Run the three variants sequentially on physical GPU 1 using the same 7B
+rank-16 LMSYS/MAF trace. The launcher saves `n128_r16_comparison.txt`.
+
+```bash
+RUN=$(mktemp -d "$PWD/benchmarks/results/v1cache_7b_r16.XXXXXXXX")
+bash benchmarks/run_streamed_io_7b.sh v1cache "$RUN" 128 16 7b 1 80
+```
+
+The table reports remaining-weight DMA calls per cold adapter in prefix-build
+batches, mean copy size, and GB/s including gaps within each transfer round.
+`layer_window_covered_pct` counts GPU copy time inside any layer's K start
+through its RoPE end, including gaps between those kernels. `next_layer_inputs`
+counts prefetches ready by the preceding layer's RoPE end. The original
+`covered_pct` field measures overlap with active kernels. For the six-point
+V1cache run, use `SLORA_STREAMED_LAYOUT=v1cache bash benchmarks/run_streamed_models.sh io "$RUN/six" 1 0`.
+
+The paired 7B experiment loads the local `/data/hub/Llama-7b` checkpoint and
+tokenizer and uses 125,000 total KV slots. It runs 128 adapters at ranks
+16, 32 and 64 in order, followed by 256 adapters at the same three ranks.
+Each point generates all adapter weights at its single rank.
+Each request has a fixed 10,000-token shared prefix. Query tokens and target
+output lengths come from first turns in `/data/hub/LMSYS-33K`. LoRA indices
+0 through N−1 correspond to the top N functions by total invocations over all
+1,440 minutes of MAF day 01. Each selected function's count divided by their
+combined total gives its adapter sampling probability.
+
+Use a fresh `RUN` directory. Each point sends Poisson arrivals at 5 req/s for
+200 seconds on GPU 0 (`resident`) and GPU 1 (`streamed`), then drains both.
+The two frozen traces reside in `benchmarks/results/lmsys_maf_topn_7b_p10000_r5_t200_seed42`.
+All ranks and both layouts reuse the corresponding N's trace. Both N values
+use the same requests and arrival times. `WORKLOAD_TRACE_DIR` overrides the
+trace directory. For fresh preparation, `SLORA_TRACE_PYTHON` can select a
+Python with PyArrow and Transformers.
+
+```bash
+bash benchmarks/run_streamed_io_7b.sh suite "$RUN"
+```
+
+The optional `bash benchmarks/run_streamed_io_7b.sh io "$RUN" 128 16` profiles
+one point separately. Its `io_overlap.json` reports device H2D time, its intersection with the K, V and
+key-RoPE kernels, and the uncovered time for MiniKV and LoRA. It includes
+separate totals for batches that build prefixes and batches with only prefix
+hits. It verifies the captured bytes against the drained worker counters.
+
+To profile 13B on physical GPU 0, set `RUN` to a fresh directory and run
+`bash benchmarks/run_streamed_models.sh io "$RUN" 13b 0`. It replays the same
+80-second, 5 req/s trace for 128 adapters at ranks 16, 32 and 64 in sequence.
+The profiled benchmark waits up to 1,800 seconds for the final reset while
+Nsight flushes the capture. Each rank writes its report to
+`$RUN/13b/n128_r<RANK>/io_overlap.json` after the worker confirms its counters.
+
 ## LMSYS Adapter Profiles
 
 The five prefix-source comparisons (`run_lmsys_preemption.sh --prefix-sources`

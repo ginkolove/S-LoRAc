@@ -1,4 +1,9 @@
-from slora.common.prefix_modes import CPU_MODES, FULL_REPREFILL, LAYER_SERIAL, LAYER_PREFETCH, LAYER_RETAINED, LAYER_ADAPTIVE, normalize_prefix_mode
+from slora.common.prefix_modes import (
+    ATTENTIONSTORE_MODES, B_FIRST_LAYOUTS, FULL_REPREFILL, FULL_RECONSTRUCT, FULL_RECONSTRUCT_LAYOUTS,
+    HOST_PREFIX_MODES, IMPRESS, LAYER_ADAPTIVE, LAYER_PREFETCH, LAYER_RETAINED, LAYER_SERIAL,
+    LAYER_SERIAL_ATTENTIONSTORE, LAYER_SERIAL_BINGXING, STREAMED_RECONSTRUCT_LAYOUTS,
+    normalize_prefix_mode, prefix_storage_layout,
+)
 from slora.common.space_plan_config import SpacePlanConfig
 
 
@@ -73,6 +78,9 @@ class InputParams:
         space_plan_config=None,
         cpu_prefix_pool_gb=None,
         impress_read_percent=None,
+        full_reconstruct_layout="resident",
+        dummy_adapters=False,
+        streamed_kv_b_first=False,
     ) -> None:
         self.max_req_total_len = max_req_total_len
         self.nccl_port = int(nccl_port)
@@ -85,7 +93,20 @@ class InputParams:
         # self.mem_ratio = mem_ratio
         # self.adapter_ratio = adapter_ratio
 
-        self.swap = swap
+        self.lowra_prefix_mode = normalize_prefix_mode(lowra_prefix_mode)
+        if self.lowra_prefix_mode in (LAYER_SERIAL_BINGXING, LAYER_SERIAL_ATTENTIONSTORE) and not enable_lowra:
+            raise ValueError(f"{self.lowra_prefix_mode} requires LowRA")
+        if full_reconstruct_layout not in FULL_RECONSTRUCT_LAYOUTS:
+            raise ValueError("unknown full reconstruction layout")
+        streamed = full_reconstruct_layout in STREAMED_RECONSTRUCT_LAYOUTS
+        if full_reconstruct_layout != "resident" and (
+                not enable_lowra or self.lowra_prefix_mode != FULL_RECONSTRUCT):
+            raise ValueError(f"{full_reconstruct_layout} layout requires MiniKV full reconstruction")
+        self.full_reconstruct_layout = full_reconstruct_layout
+        if streamed_kv_b_first and not streamed:
+            raise ValueError("streamed-kv-b-first requires the streamed layout")
+        self.streamed_kv_b_first = streamed_kv_b_first or full_reconstruct_layout in B_FIRST_LAYOUTS
+        self.swap = swap or prefix_storage_layout(self.lowra_prefix_mode, full_reconstruct_layout) != "resident"
         self.prefetch = prefetch
         self.prefetch_size = prefetch_size
         self.scheduler = scheduler
@@ -104,6 +125,7 @@ class InputParams:
         # self.kernel = kernel
 
         self.dummy = dummy
+        self.dummy_adapters = dummy or dummy_adapters
         self.no_lora_compute = no_lora_compute
         self.no_lora_swap = no_lora_swap
         # self.no_lora_copy = no_lora_copy
@@ -116,7 +138,6 @@ class InputParams:
         self.enable_lowra = enable_lowra
         self.lowra_shared_prefix_len = lowra_shared_prefix_len
         self.lowra_wait_slo_ms = lowra_wait_slo_ms
-        self.lowra_prefix_mode = normalize_prefix_mode(lowra_prefix_mode)
         self.space_plan_config = vars(SpacePlanConfig(**(space_plan_config or {})))
         if self.lowra_prefix_mode == LAYER_ADAPTIVE and (
                 not enable_lowra or scheduler != "online" or lowra_retain_layers
@@ -127,9 +148,12 @@ class InputParams:
         self.lowra_retain_top_k = lowra_retain_top_k
         self.lowra_pin_hot_adapters = int(lowra_pin_hot_adapters)
         self.cpu_prefix_token_id = cpu_prefix_token_id
-        if cpu_prefix_pool_gb is not None and (
-                cpu_prefix_pool_gb < 1 or not dummy or not enable_lowra or self.lowra_prefix_mode not in CPU_MODES):
-            raise ValueError("--cpu-prefix-pool-gb needs a positive decimal GB cap and a dummy CPU prefix mode")
+        if cpu_prefix_pool_gb is not None:
+            if cpu_prefix_pool_gb < 1 or not enable_lowra or self.lowra_prefix_mode not in HOST_PREFIX_MODES:
+                raise ValueError("--cpu-prefix-pool-gb needs a positive decimal GB cap and a CPU prefix mode")
+            if not (dummy or self.lowra_prefix_mode in ATTENTIONSTORE_MODES
+                    or (self.lowra_prefix_mode == IMPRESS and dummy_adapters)):
+                raise ValueError("--cpu-prefix-pool-gb needs dummy weights, impress with dummy adapters, or attentionstore")
         self.cpu_prefix_pool_gb = cpu_prefix_pool_gb
         self.impress_read_percent = impress_read_percent
         self.reuse_next_reconstructed = reuse_next_reconstructed

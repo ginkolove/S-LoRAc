@@ -21,18 +21,24 @@ from slora.models.peft.lora_adapter import LoraTpPartAdapter
 from slora.models.peft.lora_unordered_batch_infer import LoraUnorderedBatchInfer
 from slora.models.peft.lora_single_batch_infer import LoraPEFTBatchInfer
 from slora.models.bmm.lora_bmm_infer import LoraBmmInfer
-from slora.server.router.model_infer.infer_adapter import InferAdapter
+from slora.server.router.model_infer.infer_adapter import create_paged_infer_adapter
 from slora.server.router.model_infer.naive_infer_adapter import NaiveInferAdapter
-from slora.common.lowra_static import LowRAStaticPrefixStore
+from slora.common.cpu_baseline import CpuBaselineFullReconstructRuntime
+from slora.common.streamed_reconstruct import StreamedFullReconstructRuntime
 from slora.common.lowra_layer_runtime import LowRALayerRuntime, profile_interval
+from slora.common.layer_serial_bingxing import LayerSerialBingxingRuntime
 from slora.common.full_reprefill import (
-    FULL_REPREFILL_MODES, FULL_PREFIX_CACHE_MODES, FullPrefixKVCache, FullReprefillRuntime,
+    FULL_PREFIX_CACHE_MODES, FullPrefixKVCache, FullReprefillRuntime,
 )
-from slora.common.full_reconstruct import FullReconstructPrefixKVCache, FullReconstructRuntime
+from slora.common.full_reconstruct import (FullReconstructPrefixKVCache, FullReconstructRuntime,
+                                           create_full_reconstruct_runtime, create_prefix_store)
 from slora.common.lowra_retained import RetainedPrefixKVCache, RetainedLayerRuntime
 from slora.common.lowra_adaptive import AdaptivePrefixKVCache, AdaptiveLayerRuntime
 from slora.common.prefix_modes import FULL_REPREFILL, FULL_RECONSTRUCT, LAYER_RETAINED, LAYER_ADAPTIVE, normalize_prefix_mode
-from slora.common.prefix_modes import ACTIVE_REPREFILL, CPU_PIN_COUNTS, CPU_MODES
+from slora.common.prefix_modes import (
+    ACTIVE_REPREFILL, CPU_PIN_COUNTS, FULL_PROMPT_MODES, HOST_PREFIX_MODES, LAYER_SERIAL_ATTENTIONSTORE,
+)
+from slora.common.prefix_modes import ATTENTIONSTORE, IMPRESS, LAYER_SERIAL_BINGXING, PACKED_V1CACHE_LAYOUTS, POOLED_MINI_LAYOUTS, V1CACHE_LAYOUTS, prefix_storage_layout
 from slora.common.prefix_source_cache import ActivePrefixCache, HostPrefixBank
 from slora.utils.infer_utils import set_random_seed
 from slora.utils.infer_utils import calculate_time, mark_start, mark_end
@@ -62,6 +68,7 @@ class ModelRpcServer(rpyc.Service):
         self.prefetch_stream = prefetch_stream
         self.lowra_prefix_cache = None
         self.lowra_runtime = None
+        layout = prefix_storage_layout(input_params.lowra_prefix_mode, getattr(input_params, "full_reconstruct_layout", "resident"))
 
         if input_params.enable_lowra and (
             input_params.bmm or input_params.no_kernel or input_params.no_lora or input_params.scheduler == "peft"
@@ -123,9 +130,10 @@ class ModelRpcServer(rpyc.Service):
         for adapter_dir in tqdm(adapter_dirs, desc="load adapters"):
             self.adapter_id[adapter_dir] = len(self.adapters)
             self.adapters.append(LoraTpPartAdapter(rank_id, world_size, adapter_dir, model_cfg,
-                                                   swap=input_params.swap, dummy=input_params.dummy,
+                                                   swap=input_params.swap, dummy=getattr(input_params, "dummy_adapters", input_params.dummy),
                                                    no_lora_swap=input_params.no_lora_swap,
-						   prefetch_stream=prefetch_stream))
+                                                   prefetch_stream=prefetch_stream, v1cache_packed=layout in PACKED_V1CACHE_LAYOUTS,
+                                                   compact_dummy_host=layout in POOLED_MINI_LAYOUTS))
         self.adapter_id[None] = len(self.adapters)
         self.adapters.append(None)
 
@@ -137,46 +145,67 @@ class ModelRpcServer(rpyc.Service):
                                                         head_num,
                                                         self.model.config["hidden_size"] // head_num)
         else:
-            self.infer_adapter = InferAdapter.init(self.model.mem_manager,
-                                                   prefetch_stream)
+            self.infer_adapter = create_paged_infer_adapter(
+                self.model.mem_manager, prefetch_stream, input_params.lowra_prefix_mode, layout,
+                input_params.lowra_shared_prefix_len)
         ''' finish init adapters '''
 
         if input_params.enable_lowra and input_params.lowra_shared_prefix_len > 0:
-            if input_params.lowra_prefix_mode in FULL_REPREFILL_MODES:
+            if input_params.lowra_prefix_mode in FULL_PROMPT_MODES:
                 source = input_params.lowra_prefix_mode
                 length, pool = input_params.lowra_shared_prefix_len, self.model.mem_manager
                 bank = None
-                if source in CPU_MODES:
+                if source in HOST_PREFIX_MODES:
                     token = input_params.cpu_prefix_token_id
                     if not 0 <= token < self.model.vocab_size:
                         raise ValueError("invalid CPU bank prefix token")
                     cap = input_params.cpu_prefix_pool_gb
                     bank = HostPrefixBank(pool, [token] * length, adapter_dirs,
                                           byte_cap=cap * 10**9 if cap is not None else None, mode=source,
-                                          impress_read_percent=getattr(input_params, "impress_read_percent", None))
-                    bank.check_capacity()
+                                          auto_size=(source == IMPRESS and cap is not None and not input_params.dummy),
+                                          impress_read_percent=getattr(input_params, "impress_read_percent", None),
+                                          allow_alias=(source != LAYER_SERIAL_ATTENTIONSTORE or input_params.dummy
+                                                       or getattr(input_params, "dummy_adapters", False)))
+                    if not bank.auto_size:
+                        bank.check_capacity()
+                    planned_sources = len(bank.physical_dirs)
                     print("CPU prefix bank: %d logical adapters, %d physical entries, %d bytes/entry"
-                          % (len(adapter_dirs), len(bank.physical_dirs), bank.entry_bytes), flush=True)
-                if source == ACTIVE_REPREFILL or bank is not None:
-                    fixed = [adapter_dirs[i] for i in input_params.cpu_fixed_hot_indices] if source in CPU_PIN_COUNTS else []
-                    self.lowra_prefix_cache = ActivePrefixCache(length, pool, source, fixed, bank)
+                          % (len(adapter_dirs), planned_sources, bank.entry_bytes), flush=True)
+                if source == LAYER_SERIAL_ATTENTIONSTORE:
+                    from slora.common.layer_serial_attentionstore import LayerSerialAttentionStoreRuntime
+                    self.lowra_runtime = LayerSerialAttentionStoreRuntime(bank, input_params.lowra_workspace_loras)
+                elif source == ATTENTIONSTORE:
+                    from slora.common.attentionstore import AttentionStoreCache, AttentionStoreRuntime
+                    self.lowra_prefix_cache = AttentionStoreCache(length, pool, bank)
+                    self.lowra_runtime = AttentionStoreRuntime(length, pool, self.lowra_prefix_cache)
                 else:
-                    self.lowra_prefix_cache = FullPrefixKVCache(length, pool)
-                self.lowra_runtime = FullReprefillRuntime(
-                    input_params.lowra_shared_prefix_len, self.model.mem_manager,
-                    self.lowra_prefix_cache)
+                    if source == ACTIVE_REPREFILL or bank is not None:
+                        fixed = [adapter_dirs[i] for i in input_params.cpu_fixed_hot_indices] if source in CPU_PIN_COUNTS else []
+                        self.lowra_prefix_cache = ActivePrefixCache(length, pool, source, fixed, bank)
+                    else:
+                        self.lowra_prefix_cache = FullPrefixKVCache(length, pool)
+                    self.lowra_runtime = FullReprefillRuntime(length, pool, self.lowra_prefix_cache)
                 if bank is not None:
                     # Build each physical source once, outside replay. Runtime
                     # resets clear GPU prefixes but intentionally preserve DRAM.
-                    for directory in tqdm(bank.physical_dirs, desc="Prefill CPU prefix bank"):
+                    for directory in tqdm(bank.capture_directories(), total=planned_sources,
+                                          desc="Prefill CPU prefix bank"):
                         self.exposed_load_adapters([directory])
-                        slots = pool.alloc(length)
                         try:
-                            self._prefill_full_prefixes([directory], bank.prefix_ids, {directory: slots})
-                            bank.capture(directory, slots)
+                            if source == LAYER_SERIAL_ATTENTIONSTORE:
+                                self.lowra_runtime.capture_prefix(directory, self._prefill_full_prefixes)
+                            else:
+                                slots = pool.alloc(length)
+                                try:
+                                    self._prefill_full_prefixes([directory], bank.prefix_ids, {directory: slots})
+                                    bank.capture(directory, slots)
+                                finally:
+                                    pool.free(slots)
                         finally:
-                            pool.free(slots)
                             self.exposed_offload_adapters([])
+                    if len(bank.physical_dirs) < planned_sources:
+                        print("CPU prefix bank resized during prefill to %d physical entries for %d adapters"
+                              % (len(bank.physical_dirs), len(adapter_dirs)), flush=True)
                 print("%s initialized: prefix_len=%s, static_token_equiv=0" % (source, length))
                 set_random_seed(2147483647)
                 return
@@ -185,15 +214,8 @@ class ModelRpcServer(rpyc.Service):
                 for adapter in self.adapters
                 if adapter is not None
             }
-            static_store = LowRAStaticPrefixStore(
-                prefix_len=input_params.lowra_shared_prefix_len,
-                lora_dirs=[adapter.lora_dir for adapter in self.adapters if adapter is not None],
-                lora_ranks=lora_rank_map,
-                layer_num=self.model.layers_num,
-                tp_k_head_num=self.model.tp_k_head_num_,
-                tp_v_head_num=self.model.tp_v_head_num_,
-                head_dim=self.model.head_dim_,
-            )
+            static_store = create_prefix_store(layout, input_params.lowra_shared_prefix_len, lora_rank_map,
+                                               self.model.mem_manager, getattr(input_params, "streamed_staging_rank", None))
             static_store.bind_key_rope(
                 self.model._cos_cached[:static_store.prefix_len],
                 self.model._sin_cached[:static_store.prefix_len])
@@ -202,8 +224,12 @@ class ModelRpcServer(rpyc.Service):
                     static_store.prefix_len, self.model.mem_manager,
                     reuse_next_batch=getattr(input_params, "reuse_next_reconstructed", False),
                     pinned_lora_dirs=list(lora_rank_map)[:getattr(input_params, "lowra_pin_hot_adapters", 0)])
-                self.lowra_runtime = FullReconstructRuntime(
-                    static_store, self.model.mem_manager, self.lowra_prefix_cache)
+                self.lowra_runtime = create_full_reconstruct_runtime(
+                    layout, static_store, self.model.mem_manager, self.lowra_prefix_cache,
+                    kv_b_first=getattr(input_params, "streamed_kv_b_first", False))
+            elif input_params.lowra_prefix_mode == LAYER_SERIAL_BINGXING:
+                self.lowra_runtime = LayerSerialBingxingRuntime(
+                    static_store, self.model.mem_manager, workspace_lora_limit=input_params.lowra_workspace_loras)
             elif input_params.lowra_prefix_mode == LAYER_ADAPTIVE:
                 self.lowra_prefix_cache = AdaptivePrefixKVCache(static_store.prefix_len, self.model.mem_manager)
                 self.lowra_runtime = AdaptiveLayerRuntime(
@@ -235,7 +261,7 @@ class ModelRpcServer(rpyc.Service):
                     input_params.lowra_prefix_mode, self.lowra_runtime.reconstruction_kernel,
                     self.lowra_runtime.prefetch_workers or "12*SMs (when bounded)"), flush=True)
             print(
-                f"LowRA static store initialized: prefix_len={static_store.prefix_len}, "
+                f"LowRA prefix store initialized: prefix_len={static_store.prefix_len}, "
                 f"total_rank={static_store.total_rank}, "
                 f"static_token_equiv={getattr(input_params, 'lowra_static_token_num', 0)}"
             )
@@ -303,6 +329,8 @@ class ModelRpcServer(rpyc.Service):
             "total_slots": self.model.mem_manager.tot_size,
         }
         if self.lowra_prefix_cache is not None:
+            if getattr(self.lowra_runtime, "mode", None) == ATTENTIONSTORE:
+                self.lowra_prefix_cache.wait_for_idle_uploads()
             stats["prefix_access_before"] = self.lowra_prefix_cache.access_stats()
             stats["prefix_cache_before"] = self.lowra_prefix_cache.state_dict()
             stats["prefix_entries_cleared"] = self.lowra_prefix_cache.clear_metadata_if_inactive()
@@ -310,9 +338,27 @@ class ModelRpcServer(rpyc.Service):
             stats["adapter_entries_offloaded"] = len(getattr(self.infer_adapter, "adapter_dirs", []))
             self.infer_adapter.offload_adapters([])
         self.model.mem_manager.free_all()
+        if getattr(self.lowra_runtime, "mode", None) == LAYER_SERIAL_ATTENTIONSTORE:
+            stats.update(self.lowra_runtime.transfer_stats())
+            self.lowra_runtime.reset_transfer_stats()
+        if isinstance(self.lowra_runtime, (CpuBaselineFullReconstructRuntime, LayerSerialBingxingRuntime)):
+            stats["base_prefix_slots"] = self.model.mem_manager.base_prefix_slots
+            stats.update(self.lowra_runtime.transfer_stats())
+            self.lowra_runtime.reset_transfer_stats()
         if self.lowra_prefix_cache is not None:
             stats["prefix_cache_after"] = self.lowra_prefix_cache.state_dict()
             self.lowra_prefix_cache.reset_access_stats()
+        if isinstance(self.lowra_runtime, StreamedFullReconstructRuntime):
+            stats["streamed_mini_h2d_bytes"] = self.lowra_runtime.mini_h2d_bytes
+            if self.lowra_runtime.static_store.pingpong:
+                stats["streamed_mini_restore_h2d_bytes"] = self.lowra_runtime.mini_restore_h2d_bytes
+            stats["streamed_weight_h2d_bytes"] = self.lowra_runtime.weight_h2d_bytes
+            stats["streamed_build_cold_uploads"] = self.lowra_runtime.build_cold_uploads
+            self.lowra_runtime.reset_transfer_stats()
+        if getattr(getattr(self, "infer_adapter", None), "layout", None) in V1CACHE_LAYOUTS:
+            stats["v1cache_contiguous_allocations"] = self.infer_adapter.contiguous_allocations
+            stats["v1cache_fragmented_allocations"] = self.infer_adapter.fragmented_allocations
+            self.infer_adapter.contiguous_allocations = self.infer_adapter.fragmented_allocations = 0
         torch.cuda.reset_peak_memory_stats()
         stats["free_slots_after"] = self.model.mem_manager.can_use_mem_size
         return stats
@@ -327,6 +373,8 @@ class ModelRpcServer(rpyc.Service):
             dtype = torch.float16
         else:
             assert False, "error dtype"
+        if getattr(self.lowra_runtime, "mode", None) == LAYER_SERIAL_ATTENTIONSTORE:
+            self.lowra_runtime.validate_requests(reqs)
         batch_data = InferBatch.init_batch(batch_id, reqs, dtype, torch.cuda.current_device(), self.model.mem_manager, self.model.vocab_size)
         if self.lowra_runtime is not None:
             batch_data.lowra_prefix_len = (self.lowra_runtime.prefix_len
@@ -346,7 +394,7 @@ class ModelRpcServer(rpyc.Service):
         return
 
     @torch.no_grad()
-    def _prefill_full_prefixes(self, lora_dirs, prefix_ids, prefix_indices):
+    def _prefill_full_prefixes(self, lora_dirs, prefix_ids, prefix_indices, *, capture_kv=None):
         requests = [dict(request_id="prefix-%s" % index, adapter_dir=directory,
                          input_id=list(prefix_ids), sampling_param={})
                     for index, directory in enumerate(lora_dirs)]
@@ -354,7 +402,7 @@ class ModelRpcServer(rpyc.Service):
             "full-prefix-build", requests, torch.float16, torch.cuda.current_device(),
             self.model.mem_manager, self.model.vocab_size)
         adapters = [self.adapters[self.adapter_id[directory]] for directory in lora_dirs]
-        engine = LoraUnorderedBatchInfer(self.model, adapters, infer_adapter=self.infer_adapter)
+        engine = LoraUnorderedBatchInfer(self.model, adapters, infer_adapter=self.infer_adapter, capture_kv=capture_kv)
         # Cache owns these slots from the start; prefill must not allocate a second copy.
         with profile_interval(self.lowra_runtime.profiler, "prefix_prefill", -1):
             engine.forward(
@@ -362,7 +410,8 @@ class ModelRpcServer(rpyc.Service):
                 max_len_in_batch=prefix_batch.nopad_max_len_in_batch, input_ids=prefix_batch.input_ids,
                 b_loc=prefix_batch.nopad_b_loc, b_start_loc=prefix_batch.nopad_b_start_loc,
                 b_seq_len=prefix_batch.nopad_b_seq_len, is_prefill=True,
-                prefill_mem_index=torch.cat([prefix_indices[directory] for directory in lora_dirs]),
+                prefill_mem_index=(torch.cat([prefix_indices[directory] for directory in lora_dirs])
+                                   if prefix_indices is not None else None),
                 return_logits=False)
     
     # @calculate_time(show=True, min_cost_ms=300)
@@ -594,6 +643,10 @@ class ModelRpcServer(rpyc.Service):
             else:
                 self.adapter_prefill[adapter.r] = defaultdict(dict)
                 self.infer_adapter.load_adapters([adapter], prefetch=False)
+                if isinstance(self.lowra_runtime, (StreamedFullReconstructRuntime, CpuBaselineFullReconstructRuntime,
+                                                   LayerSerialBingxingRuntime)):
+                    # This startup profiler runs attention directly, without acquiring a prefix.
+                    self.lowra_runtime.prepare_prefill_weights([adapter.lora_dir], self.infer_adapter)
                 torch.cuda.synchronize()
                 for bs in range(2, max_bs+1, 2):
                     for input_len in tqdm(range(32, max_input_len+1, 32), desc=f"profile prefill bs={bs}, adapter={adapter.r}"):

@@ -1,5 +1,6 @@
 import unittest
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import torch
 
@@ -99,6 +100,18 @@ class PrefixSources(unittest.TestCase):
                     self.assertEqual(bank.transfer_bytes, transfer * (entry_bytes // length))
                     self.assertEqual(bank.entry_bytes, entry_bytes)
 
+    def test_impress_sizes_backing_by_complete_prefixes_and_reads_sixty_percent(self):
+        dirs = tuple(range(128))
+        prefix = [10] * 5
+        size = self.bank.entry_bytes * len(prefix) // 2
+        with patch.object(HostPrefixBank, "available_host_bytes", return_value=3 * size):
+            bank = HostPrefixBank(self.pool, prefix, dirs, byte_cap=128 * size, mode=IMPRESS,
+                                  impress_read_percent=60, auto_size=True)
+            self.assertEqual(tuple(bank.capture_directories()), dirs[:2])
+        self.assertEqual(bank.source_for, {i: i % 2 for i in dirs})
+        self.assertEqual(bank.transfer_tokens, 3)
+        self.assertEqual(bank.transfer_bytes, 3 * size // 5)
+
     def test_consecutive_batches_keep_only_intersection_and_fixed_pins(self):
         for mode in (ACTIVE_REPREFILL, *CPU_MODES, FULL_RECONSTRUCT):
             with self.subTest(mode=mode):
@@ -145,7 +158,9 @@ class PrefixSources(unittest.TestCase):
         from types import SimpleNamespace
         from unittest.mock import patch
         from benchmarks.lowra_layer_profile import build_server
+        from slora.common.attentionstore import AttentionStoreCache, AttentionStoreRuntime
         from slora.common.full_reprefill import FullReprefillRuntime
+        from slora.common.prefix_modes import ATTENTIONSTORE
         from slora.server.router.model_infer.post_process import sample
         args = SimpleNamespace(seed=42, dummy=True, smoke=True, model_dir="huggyllama/llama-7b",
                                adapter_base="dummy-lora-7b-rank-16", mode="full", prefix_len=129,
@@ -153,7 +168,8 @@ class PrefixSources(unittest.TestCase):
                                num_adapters=2, rank=16, nonzero_prefix=False)
         server, _, reqs, _ = build_server(args)
         pool = server.model.mem_manager
-        bank = HostPrefixBank(pool, reqs[0]["prefix_input_ids"], list(dict.fromkeys(r["adapter_dir"] for r in reqs)))
+        bank = HostPrefixBank(pool, reqs[0]["prefix_input_ids"], list(dict.fromkeys(r["adapter_dir"] for r in reqs)),
+                              mode=ATTENTIONSTORE)
 
         def run(name, save_cpu=False):
             logits = []
@@ -177,10 +193,21 @@ class PrefixSources(unittest.TestCase):
             for tensor in (*pool.key_buffer, *pool.value_buffer):
                 tensor.index_fill_(0, e.prefix_indices.long(), float("nan"))
             cache.evict(d)
-        cache = ActivePrefixCache(args.prefix_len, pool, CPU_READ, bank=bank)
-        server.lowra_prefix_cache = cache
-        server.lowra_runtime = FullReprefillRuntime(args.prefix_len, pool, cache)
-        actual = run("loaded")
-        self.assertEqual(cache.access_stats()["prefix_h2d_loads"], 2)
-        for x, y in zip(actual, expected):
-            torch.testing.assert_close(x, y, atol=0, rtol=0)
+        for mode in (CPU_READ, ATTENTIONSTORE):
+            with self.subTest(mode=mode):
+                if mode == ATTENTIONSTORE:
+                    cache = AttentionStoreCache(args.prefix_len, pool, bank)
+                    runtime = AttentionStoreRuntime(args.prefix_len, pool, cache)
+                    self.addCleanup(cache.executor.shutdown)
+                else:
+                    cache = ActivePrefixCache(args.prefix_len, pool, CPU_READ, bank=bank)
+                    runtime = FullReprefillRuntime(args.prefix_len, pool, cache)
+                server.lowra_prefix_cache, server.lowra_runtime = cache, runtime
+                actual = run(mode)
+                self.assertEqual(cache.access_stats()["prefix_h2d_loads"], 2)
+                for x, y in zip(actual, expected):
+                    torch.testing.assert_close(x, y, atol=0, rtol=0)
+                for d, entry in list(cache.entries.items()):
+                    for tensor in (*pool.key_buffer, *pool.value_buffer):
+                        tensor.index_fill_(0, entry.prefix_indices, float("nan"))
+                    cache.evict(d)

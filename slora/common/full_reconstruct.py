@@ -3,10 +3,59 @@
 import torch
 
 from slora.common.full_reprefill import FullPrefixKVCache, FullReprefillRuntime
-from slora.common.prefix_modes import FULL_RECONSTRUCT
+from slora.common.prefix_modes import (
+    B_FIRST_LAYOUTS, CPU_FULL_UPLOAD_LAYOUTS, CPU_ZERO, FULL_RECONSTRUCT, PINGPONG_LAYOUTS,
+    STREAMED_RECONSTRUCT_LAYOUTS, TOPPINGS, TOPPINGS_JENGA, TOPPINGS_LAYOUTS, TOPPINGS_ONE,
+    V1CACHE_JENGA, V1CACHE_JENGA1, V1CACHE_JENGA2, V1CACHE_JENGA_LAYOUTS,
+)
 from slora.common.lowra_layer_runtime import (
     prepare_reconstruction_metadata, profile_interval, reconstruct_prefix_layer,
 )
+
+
+def create_prefix_store(layout, prefix_len, ranks, pool, staging_rank=None):
+    from slora.common.lowra_static import LowRAStaticPrefixStore
+
+    if layout in TOPPINGS_LAYOUTS:
+        from slora.common.toppings import ToppingsJengaPrefixStore, ToppingsOnePrefixStore, ToppingsPrefixStore
+        stores = {TOPPINGS: ToppingsPrefixStore, TOPPINGS_ONE: ToppingsOnePrefixStore,
+                  TOPPINGS_JENGA: ToppingsJengaPrefixStore}
+        return stores[layout](prefix_len, ranks, pool)
+    if layout in V1CACHE_JENGA_LAYOUTS:
+        from slora.common.cpu_baseline import (
+            V1cacheJengaPrefixStore, V1cacheJenga1PrefixStore, V1cacheJenga2PrefixStore,
+        )
+        stores = {V1CACHE_JENGA: V1cacheJengaPrefixStore, V1CACHE_JENGA1: V1cacheJenga1PrefixStore,
+                  V1CACHE_JENGA2: V1cacheJenga2PrefixStore}
+        return stores[layout](prefix_len, ranks, pool)
+    if layout in CPU_FULL_UPLOAD_LAYOUTS:
+        from slora.common.cpu_baseline import CpuBaselinePrefixStore, CpuZeroPrefixStore
+        store = CpuZeroPrefixStore if layout == CPU_ZERO else CpuBaselinePrefixStore
+        return store(prefix_len, ranks, pool)
+    args = (prefix_len, list(ranks), ranks, pool.layer_num, pool.head_num, pool.head_num, pool.head_dim)
+    options = dict(dtype=pool.dtype, device=pool.device)
+    if layout in STREAMED_RECONSTRUCT_LAYOUTS:
+        from slora.common.streamed_reconstruct import StreamedPrefixStore
+        return StreamedPrefixStore(*args, staging_rank=staging_rank, pingpong=layout in PINGPONG_LAYOUTS,
+                                   **options)
+    return LowRAStaticPrefixStore(*args, **options)
+
+
+def create_full_reconstruct_runtime(layout, store, pool, cache, profiler=None, kv_b_first=False):
+    if layout in V1CACHE_JENGA_LAYOUTS:
+        from slora.common.cpu_baseline import V1cacheJengaFullReconstructRuntime
+        return V1cacheJengaFullReconstructRuntime(store, pool, cache, profiler)
+    if layout in TOPPINGS_LAYOUTS:
+        from slora.common.toppings import ToppingsFullReconstructRuntime
+        return ToppingsFullReconstructRuntime(store, pool, cache, profiler)
+    if layout in CPU_FULL_UPLOAD_LAYOUTS:
+        from slora.common.cpu_baseline import CpuBaselineFullReconstructRuntime
+        return CpuBaselineFullReconstructRuntime(store, pool, cache, profiler)
+    if layout in STREAMED_RECONSTRUCT_LAYOUTS:
+        from slora.common.streamed_reconstruct import StreamedFullReconstructRuntime
+        return StreamedFullReconstructRuntime(store, pool, cache, profiler,
+                                             kv_b_first=kv_b_first or layout in B_FIRST_LAYOUTS)
+    return FullReconstructRuntime(store, pool, cache, profiler)
 
 
 class FullReconstructPrefixKVCache(FullPrefixKVCache):

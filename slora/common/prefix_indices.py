@@ -33,6 +33,9 @@ class PrefixIndexCache:
 class PrefixIndexedFrame:
     """Serving consumes unique tables; expanded views are diagnostic-only."""
 
+    def before_qkv(self, layer_id):
+        """Resident query weights are immediately readable."""
+
     @property
     def prefix_b_loc(self):
         return self.prefix_locations(0)

@@ -39,7 +39,8 @@ from .sampling_params import SamplingParams
 from .httpserver.manager import HttpServerManager
 from .detokenization.manager import start_detokenization_process
 from .router.manager import start_router_process
-from slora.common.prefix_modes import IMPRESS, add_impress_read_argument
+from slora.common.prefix_modes import IMPRESS, add_impress_read_argument, add_full_reconstruct_layout_argument
+from slora.common.prefix_modes import LAYER_SERIAL_ATTENTIONSTORE, LAYER_SERIAL_BINGXING, STREAMED_RECONSTRUCT_LAYOUTS
 
 from slora.utils.net_utils import alloc_can_use_network_port
 from slora.common.configs.config import setting
@@ -366,6 +367,8 @@ def print_mem_stats(args):
                 fake_model = LoRAProphet(lora_name, model_name,
                                          adapter_dir=lora_dir,
                                          base_model_dir=model_dir)
+        elif getattr(args, "dummy_adapters", False):
+            fake_model = LoRAProphet(lora_name, model_name, base_model_dir=model_dir)
         else:
             fake_model = LoRAProphet(lora_name, model_name,
                                      adapter_dir=lora_dir,
@@ -430,8 +433,9 @@ def main():
                         help="Repeated shared prefix token used to prefill the benchmark CPU bank.")
     parser.add_argument("--cpu-fixed-hot-indices", type=int, nargs="+", default=(0, 1))
     add_impress_read_argument(parser)
-    parser.add_argument("--cpu-prefix-pool-gb", type=int, help="Dummy performance replay only: cap physical "
-                        "host prefix KV in decimal GB, reusing whole source entries across adapters.")
+    parser.add_argument("--cpu-prefix-pool-gb", type=int, help="Cap physical host prefix KV in decimal GB. "
+                        "AttentionStore defaults to available RAM and shares whole sources when needed. "
+                        "Impress also accepts this cap with dummy adapters. Other modes require dummy weights.")
     parser.add_argument("--reuse-next-reconstructed", action="store_true",
                         help="Keep complete MiniKV reconstructions needed by the next batch; evict the rest.")
     parser.add_argument("--schedule-interval", type=int, default=1,
@@ -439,6 +443,7 @@ def main():
     parser.add_argument("--max-active-loras", type=int, default=None,
                         help="online: cap distinct running adapters; skip incompatible waiting requests.")
     parser.add_argument("--profile", action="store_true")
+    parser.add_argument("--dummy-adapters", action="store_true", help="Generate adapter weights independently of the base model.")
     parser.add_argument("--batch-num-adapters", type=int, default=None)
     parser.add_argument("--enable-abort", action="store_true")
 
@@ -453,7 +458,8 @@ def main():
     parser.add_argument("--enable-lowra", action="store_true")
     parser.add_argument("--lowra-shared-prefix-len", type=int, default=0)
     parser.add_argument("--lowra-prefix-mode", type=normalize_prefix_mode, choices=PREFIX_MODES,
-                        default=FULL_REPREFILL, help="full-reprefill: prefix prefill + LRU; minikv-full_reconstruct: complete MiniKV reconstruction + LRU; minikv-layer_serial: per-forward layer reconstruction; minikv-layer_retained: retain first K layers per active adapter and reconstruct the rest. Legacy names are accepted.")
+                        default=FULL_REPREFILL, help="full-reprefill: prefix prefill + LRU; minikv-full_reconstruct: complete MiniKV reconstruction + LRU; minikv-layer_serial: per-forward layer reconstruction; layer_serial_bingxing: stream cold MiniKV and LoRA during layer-serial forward; layer_serial_attentionstore: alternate two GPU buffers for complete host prefix KV every forward; minikv-layer_retained: retain first K layers per active adapter and reconstruct the rest. Legacy names are accepted.")
+    add_full_reconstruct_layout_argument(parser)
     parser.add_argument("--lowra-workspace-loras", type=int, default=None,
                         help="Optional active unique-LoRA limit for layer modes; no memory is preallocated.")
     parser.add_argument("--lowra-reconstruction-kernel", choices=("auto", "bounded"), default="auto",
@@ -497,6 +503,13 @@ def main():
         parser.error("lowra-runtime-stats-interval must be positive")
     if args.lowra_runtime_stats_path and not args.enable_lowra:
         parser.error("lowra-runtime-stats-path requires enable-lowra")
+    if args.full_reconstruct_layout != "resident" and (
+            not args.enable_lowra or args.lowra_prefix_mode != FULL_RECONSTRUCT or args.tp != 1):
+        parser.error(f"{args.full_reconstruct_layout} requires --enable-lowra --lowra-prefix-mode minikv-full_reconstruct --tp 1")
+    if args.lowra_prefix_mode == LAYER_SERIAL_BINGXING and (not args.enable_lowra or args.tp != 1):
+        parser.error("layer_serial_bingxing requires --enable-lowra --tp 1")
+    if args.streamed_kv_b_first and args.full_reconstruct_layout not in STREAMED_RECONSTRUCT_LAYOUTS:
+        parser.error("--streamed-kv-b-first requires a streamed full reconstruction layout")
 
     if args.running_max_req_size is None:
         args.running_max_req_size = args.max_total_token_num if args.scheduler == "online" else 1000
@@ -510,6 +523,9 @@ def main():
         batch_max_tokens = (args.max_total_token_num if args.scheduler == "online" else
                             max(int(1 / 6 * args.max_total_token_num), args.max_req_total_len))
         args.batch_max_tokens = batch_max_tokens
+    elif args.scheduler != "online" and args.lowra_prefix_mode == LAYER_SERIAL_ATTENTIONSTORE:
+        if args.batch_max_tokens < args.max_req_total_len - args.lowra_shared_prefix_len:
+            parser.error("batch_max_tokens must cover the maximum private sequence length")
     elif args.scheduler != "online":
         assert (
             args.batch_max_tokens >= args.max_req_total_len
@@ -570,18 +586,21 @@ def main():
     router_init_state = pipe_router_reader.recv()
     detoken_init_state = pipe_detoken_reader.recv()
 
-    if router_init_state != "init ok" or detoken_init_state != "init ok":
-        proc_router.kill()
-        proc_detoken.kill()
+    if not (router_init_state == detoken_init_state == "init ok"
+            and proc_router.is_alive() and proc_detoken.is_alive()):
+        for process in (proc_router, proc_detoken):
+            if process.is_alive():
+                process.kill()
         print(
             "router init state:",
             router_init_state,
             "detoken init state:",
             detoken_init_state,
+            "worker exit codes:",
+            proc_router.exitcode,
+            proc_detoken.exitcode,
         )
         sys.exit(1)
-
-    assert proc_router.is_alive() and proc_detoken.is_alive()
 
     print_mem_stats(args)
 

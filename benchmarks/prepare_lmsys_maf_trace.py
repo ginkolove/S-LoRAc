@@ -2,18 +2,20 @@
 
 import argparse
 from collections import Counter
+from contextlib import contextmanager
 import csv
 import hashlib
 import json
 import math
 from pathlib import Path
 import sys
+import tarfile
 
 import numpy as np
 from tqdm import tqdm
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from benchmarks.lmsys_maf_trace import HF_PROFILE, PROFILE_SCHEMAS, chameleon_profile, hf_profile, load_trace
+from benchmarks.lmsys_maf_trace import HF_PROFILE, MAF_MAPPINGS, PROFILE_SCHEMAS, chameleon_profile, hf_profile, load_trace
 
 
 def file_hash(path):
@@ -36,11 +38,26 @@ def save_artifact(path, value):
     return dict(path=str(path.resolve()), sha256=hashlib.sha256(content).hexdigest())
 
 
-def aggregate_maf(path, num_adapters, skewness, minute_start, minute_end):
+@contextmanager
+def maf_csv(path, member):
+    if member is None:
+        with Path(path).open(newline="") as source:
+            yield source
+        return
+    with tarfile.open(path, mode="r|*") as archive:
+        for entry in archive:
+            if entry.isfile() and entry.name == member:
+                with archive.extractfile(entry) as source:
+                    yield (line.decode("utf-8") for line in source)
+                return
+    raise ValueError(f"MAF archive does not contain {member}")
+
+
+def aggregate_maf(path, num_adapters, skewness, minute_start, minute_end, *, mapping="block-round-robin", member=None):
     if num_adapters <= 0 or skewness <= 0 or not 1 <= minute_start <= minute_end <= 1440:
         raise ValueError("invalid MAF adapter count, skewness or minute window")
     counts = Counter()
-    with Path(path).open(newline="") as source:
+    with maf_csv(path, member) as source:
         reader = csv.DictReader(source)
         minutes = [str(minute) for minute in range(minute_start, minute_end + 1)]
         if not set(minutes + ["HashOwner", "HashApp", "HashFunction"]).issubset(reader.fieldnames):
@@ -55,18 +72,25 @@ def aggregate_maf(path, num_adapters, skewness, minute_start, minute_end):
     if not counts:
         raise ValueError("MAF window has no invocations")
     ordered = sorted(counts.items(), key=lambda item: (-item[1], item[0]))
+    if mapping not in MAF_MAPPINGS:
+        raise ValueError(f"unknown MAF mapping {mapping}")
+    top_n = mapping == "top-n"
+    if top_n and (num_adapters > len(ordered) or skewness != 1):
+        raise ValueError("top-n needs N distinct active functions and skewness 1")
+    selected = ordered[:num_adapters] if top_n else ordered
     loads = [0] * num_adapters
     assignments = hashlib.sha256()
-    for position, (key, count) in enumerate(ordered):
-        adapter = (position // skewness) % num_adapters
+    for position, (key, count) in enumerate(selected):
+        adapter = position if top_n else (position // skewness) % num_adapters
         loads[adapter] += count
         assignments.update((json.dumps([key, count, adapter]) + "\n").encode())
     total = sum(loads)
     probabilities = [load / total for load in loads]
     popularities = sorted(probabilities, reverse=True)
-    return dict(source=str(Path(path).resolve()), source_sha256=file_hash(path),
+    profile = dict(source=str(Path(path).resolve()), source_sha256=file_hash(path),
                 minute_start=minute_start, minute_end=minute_end, skewness=skewness,
-                mapping="sort by descending invocation count, tie by function key; (position // skewness) % N",
+                mapping=("top N by descending invocation count, tie by function key, one per adapter" if top_n else
+                         "sort by descending invocation count, tie by function key; (position // skewness) % N"),
                 active_functions=len(ordered), total_invocations=total,
                 adapter_loads=loads, adapter_probabilities=probabilities,
                 distribution_summary=dict(top1_share=popularities[0],
@@ -76,6 +100,12 @@ def aggregate_maf(path, num_adapters, skewness, minute_start, minute_end):
                                           nonzero_adapters=sum(load > 0 for load in loads),
                                           effective_adapters=1.0 / sum(p * p for p in probabilities)),
                 assignment_sha256=assignments.hexdigest())
+    if member:
+        profile["source_member"] = member
+    if top_n:
+        profile["window_total_invocations"] = sum(counts.values())
+        profile["top_functions"] = [dict(function_key=list(key), invocations=count) for key, count in selected]
+    return profile
 
 
 def poisson_arrivals(rate, duration, rng):
@@ -156,10 +186,14 @@ def build_trace(args):
         distribution = dict(adapter_distribution="uniform_rank_within_rank_zipf")
     else:
         profile = aggregate_maf(args.maf_file, args.num_adapters, args.maf_skewness,
-                                args.maf_minute_start, args.maf_minute_end)
-        profile_name = "maf_%s_minutes%s-%s_skew%s_adapters%s.json" % (args.maf_file.stem,
+                                args.maf_minute_start, args.maf_minute_end, mapping=args.maf_mapping,
+                                member=args.maf_member)
+        source_name = Path(args.maf_member or args.maf_file).stem
+        if args.maf_mapping == "top-n":
+            source_name += "_top_n"
+        profile_name = "maf_%s_minutes%s-%s_skew%s_adapters%s.json" % (source_name,
                         args.maf_minute_start, args.maf_minute_end, args.maf_skewness, args.num_adapters)
-        distribution = dict(adapter_distribution="maf_block_round_robin", maf_skewness=args.maf_skewness,
+        distribution = dict(adapter_distribution=MAF_MAPPINGS[args.maf_mapping], maf_skewness=args.maf_skewness,
                             maf_minute_start=args.maf_minute_start, maf_minute_end=args.maf_minute_end)
     paths = sorted(args.dataset.glob("*.parquet")) if args.dataset.is_dir() else [args.dataset]
     if not paths:
@@ -232,6 +266,8 @@ def parse_args(argv=None):
     parser.add_argument("--maf-file", type=Path, default=Path(
         "/data/hub/MAF/azurefunctions2019/invocations_per_function_md.anon.d01.csv"))
     parser.add_argument("--maf-skewness", type=int, default=1)
+    parser.add_argument("--maf-mapping", choices=MAF_MAPPINGS, default="block-round-robin")
+    parser.add_argument("--maf-member", help="read this CSV member directly from the supplied MAF tar archive")
     parser.add_argument("--maf-minute-start", type=int, default=1)
     parser.add_argument("--maf-minute-end", type=int, default=1440,
                         help="Inclusive last MAF minute; default is the full d01 day, not its first hour.")

@@ -9,6 +9,7 @@ import os
 from pathlib import Path
 import shlex
 import subprocess
+import tarfile
 import tempfile
 import time
 from types import SimpleNamespace
@@ -254,6 +255,34 @@ class TraceTests(unittest.TestCase):
             self.assertEqual(one["adapter_loads"], [60, 40])
             self.assertEqual(two["adapter_loads"], [70, 30])
             self.assertEqual(one["active_functions"], 4)
+
+    def test_maf_top_n_keeps_one_function_per_adapter_and_excludes_the_tail(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            csv_path = Path(tmp) / "day.csv"
+            csv_path.write_text("HashOwner,HashApp,HashFunction,1,2\n"
+                                "o,a,x,3,2\no,a,x,5,0\no,a,z,2,2\no,a,y,3,1\no,a,w,1,0\n")
+            archive = Path(tmp) / "maf.tar.xz"
+            with tarfile.open(archive, "w:xz") as file:
+                file.add(csv_path, arcname="day.csv")
+            maf = aggregate_maf(archive, 2, 1, 1, 2, mapping="top-n", member="day.csv")
+            self.assertEqual([row["function_key"][-1] for row in maf["top_functions"]], ["x", "y"])
+            self.assertEqual(maf["window_total_invocations"], 19)
+            self.assertEqual(maf["adapter_loads"], [10, 4])
+            self.assertEqual(maf["adapter_probabilities"], [10 / 14, 4 / 14])
+            data = fixture()
+            data["config"]["adapter_distribution"] = "maf_top_n_functions"
+            data["maf"] = maf
+            path = Path(tmp) / "trace.json"
+            path.write_text(json.dumps(data))
+            args = parse_fixture(path, rank=16, mode="minikv-full_reconstruct",
+                                 extra=["--maf-mapping", "top-n", "--dummy-adapters"])
+            cmd = server_command(args, Path(tmp) / "stats")
+            self.assertIn("--dummy-adapters", cmd)
+            self.assertNotIn("--dummy", cmd)
+            data["maf"]["adapter_probabilities"].reverse()
+            path.write_text(json.dumps(data))
+            with self.assertRaisesRegex(ValueError, "one-function-per-adapter"):
+                load_trace(path)
 
     def test_independent_poisson_stream_does_not_fix_request_count(self):
         def generate():

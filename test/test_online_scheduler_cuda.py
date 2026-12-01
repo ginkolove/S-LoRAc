@@ -13,7 +13,9 @@ import unittest
 import torch
 
 from test_online_scheduler import request, make_router, drain
-from slora.common.prefix_modes import FULL_REPREFILL, FULL_RECONSTRUCT, LAYER_SERIAL, LAYER_RETAINED
+from slora.common.prefix_modes import (
+    FULL_REPREFILL, FULL_RECONSTRUCT, LAYER_SERIAL, LAYER_SERIAL_ATTENTIONSTORE, LAYER_SERIAL_BINGXING, LAYER_RETAINED,
+)
 from slora.server.router.model_infer.model_rpc import ModelRpcClient
 from slora.server.router.online_req_queue import OnlineReqQueue
 
@@ -25,6 +27,7 @@ class OnlineModelTests(unittest.TestCase):
         from benchmarks.lowra_layer_profile import build_server
         for mode, retained, top_k in ((FULL_RECONSTRUCT, 0, None),
                                       (LAYER_SERIAL, 0, None),
+                                      (LAYER_SERIAL_BINGXING, 0, None),
                                       (LAYER_RETAINED, 3, 1)):
             with self.subTest(mode=mode):
                 args = SimpleNamespace(seed=42, dummy=True, smoke=True,
@@ -53,7 +56,9 @@ class OnlineModelTests(unittest.TestCase):
                         server.lowra_prefix_cache.evict_many(list(server.lowra_prefix_cache.entries))
                 server.exposed_offload_adapters([])
                 pool = server.model.mem_manager
-                queue = OnlineReqQueue(pool.tot_size, 1000, 10, 17, mode,
+                capacity = pool.tot_size - pool.base_prefix_slots
+                width = pool.cell_size if mode == LAYER_SERIAL_BINGXING else None
+                queue = OnlineReqQueue(capacity, 1000, 10, 17, mode, mini_slot_width=width,
                                        layer_num=3, retain_layers=retained, retain_top_k=top_k)
                 router = make_router(queue, ModelRpcClient(server, 1), {d: 16 for d in dirs})
                 router.input_params.lowra_prefix_mode = mode
@@ -74,7 +79,7 @@ class OnlineModelTests(unittest.TestCase):
                 if server.lowra_prefix_cache is not None:
                     self.assertTrue(all(entry.ref_count == 0 for entry in server.lowra_prefix_cache.entries.values()))
                     server.lowra_prefix_cache.evict_many(list(server.lowra_prefix_cache.entries))
-                self.assertEqual(pool.can_use_mem_size, pool.tot_size)
+                self.assertEqual(pool.can_use_mem_size, capacity)
                 print("online staggered GPU check: %s preemptions=%s free=%s/%s" % (
                     mode, router.online_preemptions, pool.can_use_mem_size, pool.tot_size), flush=True)
                 del router, server, pool, profiler
@@ -84,7 +89,8 @@ class OnlineModelTests(unittest.TestCase):
     def test_pressure_matches_uninterrupted_generation_in_every_prefix_mode(self):
         from benchmarks.lowra_layer_profile import build_server
         configs = [(FULL_REPREFILL, 0, None), (FULL_RECONSTRUCT, 0, None),
-                   (LAYER_SERIAL, 0, None), ("layer_prefetch", 0, None),
+                   (LAYER_SERIAL, 0, None), (LAYER_SERIAL_BINGXING, 0, None),
+                   (LAYER_SERIAL_ATTENTIONSTORE, 0, None), ("layer_prefetch", 0, None),
                    (LAYER_RETAINED, 2, None), (LAYER_RETAINED, 3, 1)]
         for mode, retained, top_k in configs:
             with self.subTest(mode=mode, retained=retained, top_k=top_k):
@@ -117,8 +123,10 @@ class OnlineModelTests(unittest.TestCase):
                         server.lowra_prefix_cache.evict_many(list(server.lowra_prefix_cache.entries))
                 server.exposed_offload_adapters([])
                 pool = server.model.mem_manager
-                self.assertEqual(pool.can_use_mem_size, pool.tot_size)
-                queue = OnlineReqQueue(pool.tot_size, 1000, 10, args.prefix_len, mode,
+                capacity = pool.tot_size - pool.base_prefix_slots
+                self.assertEqual(pool.can_use_mem_size, capacity)
+                width = pool.cell_size if mode == LAYER_SERIAL_BINGXING else None
+                queue = OnlineReqQueue(capacity, 1000, 10, args.prefix_len, mode, mini_slot_width=width,
                                        layer_num=3, retain_layers=retained, retain_top_k=top_k)
                 router = make_router(queue, ModelRpcClient(server, 1), {d: 16 for d in dirs})
                 router.input_params.lowra_prefix_mode = mode
@@ -139,7 +147,7 @@ class OnlineModelTests(unittest.TestCase):
                 if server.lowra_prefix_cache is not None:
                     self.assertTrue(all(entry.ref_count == 0 for entry in server.lowra_prefix_cache.entries.values()))
                     server.lowra_prefix_cache.evict_many(list(server.lowra_prefix_cache.entries))
-                self.assertEqual(pool.can_use_mem_size, pool.tot_size)
+                self.assertEqual(pool.can_use_mem_size, capacity)
                 self.assertEqual(pool.workspace_token_equiv, 0)
                 print("online GPU check: %s K=%s top_k=%s preemptions=%s recomputed=%s free=%s/%s" % (
                     mode, retained, top_k, router.online_preemptions,

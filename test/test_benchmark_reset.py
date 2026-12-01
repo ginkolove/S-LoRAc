@@ -1,6 +1,7 @@
 """Fault injection for the benchmark's destructive, post-replay reset."""
 import asyncio
 import json
+import os
 from pathlib import Path
 import tempfile
 import unittest
@@ -9,7 +10,7 @@ import uuid
 
 from aiohttp import web
 from aiohttp.test_utils import TestServer
-from benchmarks.lowra_saturation_exp import finalize_point, reset_runtime
+from benchmarks.lowra_saturation_exp import finalize_point, parse_args, reset_runtime
 from slora.server import api_server
 from slora.server.httpserver.manager import HttpServerManager
 from slora.server.io_struct import LowRAResetAck
@@ -24,6 +25,7 @@ class ResetTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         self.manager = HttpServerManager.__new__(HttpServerManager)
         self.manager.reset_operations = {}
+        self.manager.reset_result_ttl = 300
         self.manager.full_reprefill = True
         self.manager.shared_prefix_ids = (1,)
         self.manager.send_to_router = Mock()
@@ -46,7 +48,8 @@ class ResetTests(unittest.IsolatedAsyncioTestCase):
         async def send(req):
             router_calls.append(req.req_id)
             hits = 17 if len(router_calls) == 1 else 0
-            rank = dict(free_slots_after=64, total_slots=64,
+            rank = dict(free_slots_after=48, total_slots=64, base_prefix_slots=16,
+                        cpu_baseline_peak_mini_slots=3,
                         prefix_access_before=dict(batch_unique_hits=hits, batch_unique_misses=3))
             self.manager._finish_reset(LowRAResetAck(req.req_id, True, "ok", dict(per_rank=[rank])))
         self.manager.send_to_router.send_pyobj = send
@@ -69,6 +72,7 @@ class ResetTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(http_calls[0], http_calls[1])
         self.assertEqual(final["reset"], dict(operation_id=str(http_calls[0]), status="confirmed"))
         self.assertEqual(final["runtime"]["prefix_cache_stats"]["hit_ratio"], 0.85)
+        self.assertEqual(final["runtime"]["cpu_baseline_peak_mini_slots"], 3)
         self.assertFalse((self.root / "checkpoints/point.json").exists())
 
     async def test_busy_retries_but_leak_is_not_a_valid_point(self):
@@ -88,6 +92,70 @@ class ResetTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(saved["result"]["completed_requests"], 878)
         self.assertEqual(saved["reset"]["status"], "unconfirmed")
         self.assertFalse((self.root / "point.json").exists())
+
+    async def test_profile_flush_outlasts_old_reset_deadline(self):
+        argv = ["bench", "--mode", "minikv-full_reconstruct", "--full-reconstruct-layout", "streamed",
+                "--output-dir", str(self.root)]
+        with patch("sys.argv", argv), patch.dict(os.environ, SLORA_STREAMED_IO_NVTX="1"):
+            timeout = parse_args().final_reset_timeout
+        ops = []
+        clock = Mock()
+        clock.monotonic.return_value = 0
+        async def handle(request):
+            ops.append(request.query["operation_id"])
+            if len(ops) == 1:
+                clock.monotonic.return_value = 360
+                return web.json_response(dict(operation_id=ops[-1], ok=False), status=504)
+            rank = dict(total_slots=64, free_slots_after=64,
+                        streamed_mini_h2d_bytes=123, streamed_weight_h2d_bytes=456)
+            return web.json_response(dict(operation_id=ops[-1], ok=True, stats=dict(per_rank=[rank])))
+        with patch("benchmarks.lowra_saturation_exp.time", clock):
+            await finalize_point(point(), self.root, "point", await self.server(handle), self.proc,
+                                 reset_timeout=timeout)
+        final = json.loads((self.root / "point.json").read_text())
+        self.assertEqual(ops, [ops[0], ops[0]])
+        self.assertTrue(final["result"]["valid"])
+        self.assertEqual(final["reset"]["status"], "confirmed")
+        self.assertEqual(final["runtime"]["streamed_mini_h2d_bytes"], 123)
+        self.assertEqual(final["runtime"]["streamed_weight_h2d_bytes"], 456)
+
+    async def test_pending_reset_and_late_reply_share_one_snapshot(self):
+        sent = asyncio.Event()
+        async def send(req):
+            sent.set()
+        self.manager.send_to_router.send_pyobj.side_effect = send
+        with patch("slora.server.httpserver.manager.time") as clock:
+            clock.monotonic.return_value = 0
+            first = asyncio.create_task(self.manager.reset_lowra_runtime("op"))
+            await sent.wait()
+            clock.monotonic.return_value = 400  # Past the ordinary 300 s cache lifetime.
+            retry = asyncio.create_task(self.manager.reset_lowra_runtime("op"))
+            await asyncio.sleep(0)
+            self.manager._finish_reset(LowRAResetAck("op", True, "flushed", {"bytes": 123}))
+            original, duplicate = await asyncio.wait_for(asyncio.gather(first, retry), timeout=2)
+            self.assertEqual(original, (200, dict(ok=True, message="flushed", stats={"bytes": 123})))
+            self.assertEqual(duplicate, original)
+            clock.monotonic.return_value = 680  # Retention starts at completion, at 400 s.
+            self.assertEqual(await self.manager.reset_lowra_runtime("op"), original)
+        self.assertEqual(self.manager.send_to_router.send_pyobj.call_count, 1)
+
+    async def test_cancelled_waiter_can_retrieve_a_dispatch_error(self):
+        started, fail = asyncio.Event(), asyncio.Event()
+        async def send(req):
+            started.set()
+            await fail.wait()
+            raise OSError("router send failed")
+        self.manager.send_to_router.send_pyobj.side_effect = send
+        first = asyncio.create_task(self.manager.reset_lowra_runtime("op"))
+        await started.wait()
+        first.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await first
+        fail.set()
+        status, reply = await asyncio.wait_for(self.manager.reset_lowra_runtime("op"), timeout=2)
+        self.assertEqual(status, 500)
+        self.assertIn("router send failed", reply["message"])
+        self.assertEqual(self.manager.send_to_router.send_pyobj.call_count, 1)
 
     async def test_cancelled_waiter_duplicate_and_busy_ack(self):
         sent = asyncio.Event()

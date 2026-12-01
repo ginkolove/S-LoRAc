@@ -249,6 +249,8 @@ class PackedReconstructionTests(unittest.TestCase):
             if cache is not None:
                 self.assertGreater(cache.retained_layer_reuses, 0)
                 cache.release_many(dirs)
+                # Ready inactive prefixes belong to the cache until evicted.
+                cache.evict_many(list(cache.entries))
         memory.free(private_locs)
         infer.offload_adapters([])
         memory.free(held)

@@ -10,8 +10,10 @@ import uuid
 
 from ..io_struct import Batch
 from .req_queue import ReqQueue
+from .full_reprefill_req_queue import private_or_mini_peak
 from slora.common.prefix_modes import (
-    FULL_REPREFILL, FULL_PREFIX_CACHE_MODES, PREFILL_BUILD_MODES, LAYER_RETAINED, normalize_prefix_mode,
+    FULL_REPREFILL, FULL_PREFIX_CACHE_MODES, PREFILL_BUILD_MODES, LAYER_RETAINED, LAYER_SERIAL_BINGXING,
+    layer_workspace_banks, mini_kv_slots, normalize_prefix_mode,
 )
 
 
@@ -28,7 +30,8 @@ class OnlineReqQueue(ReqQueue):
     def __init__(self, max_total_tokens, batch_max_tokens, running_max_req_size,
                  prefix_len=0, prefix_mode=FULL_REPREFILL, layer_num=1,
                  retain_layers=0, retain_top_k=None, pinned_lora_dirs=(),
-                 max_active_loras=None, workspace_lora_limit=None):
+                 max_active_loras=None, workspace_lora_limit=None, mini_slot_width=None,
+                 full_reconstruct_layout="resident"):
         super().__init__(max_total_tokens, batch_max_tokens, running_max_req_size)
         self.prefix_len = prefix_len
         self.prefix_mode = normalize_prefix_mode(prefix_mode)
@@ -38,6 +41,8 @@ class OnlineReqQueue(ReqQueue):
         self.pinned_lora_dirs = set(pinned_lora_dirs)
         self.max_active_loras = max_active_loras
         self.workspace_lora_limit = workspace_lora_limit
+        self.mini_slot_width = mini_slot_width
+        self.full_reconstruct_layout = full_reconstruct_layout
         self.prefix_cache_state = {}
 
     def update_prefix_cache_state(self, state):
@@ -58,6 +63,8 @@ class OnlineReqQueue(ReqQueue):
         pinned = self.pinned_lora_dirs | set(state.get("pinned_lora_dirs", ()))
         private = sum(self.known_tokens(req) for req in requests) + len(selected)
         adapters = sum(4 * lora_ranks[directory] for directory in needed)
+        if self.prefix_mode == LAYER_SERIAL_BINGXING:
+            adapters += sum(mini_kv_slots(self.prefix_len, lora_ranks[d], self.mini_slot_width) for d in needed)
         query_tokens = sum(self.known_tokens(req) for req in selected)
         prefix_build_tokens = 0
         scratch = 0
@@ -66,7 +73,10 @@ class OnlineReqQueue(ReqQueue):
         if self.prefix_len and self.prefix_mode in FULL_PREFIX_CACHE_MODES:
             for directory in cached | needed:
                 before[directory] = after[directory] = self.prefix_len
-            prefix_build_tokens = len({r.adapter_dir for r in selected} - cached) * self.prefix_len
+            misses = {r.adapter_dir for r in selected} - cached
+            prefix_build_tokens = len(misses) * self.prefix_len
+            private = private_or_mini_peak(private, running, misses, self.prefix_len,
+                                           lora_ranks, self.mini_slot_width, self.full_reconstruct_layout)
         elif self.prefix_len and self.prefix_mode == LAYER_RETAINED:
             slots = (self.prefix_len * self.retain_layers + self.layer_num - 1) // self.layer_num
             if pinned:
@@ -85,7 +95,8 @@ class OnlineReqQueue(ReqQueue):
             scratch_count = len(needed) if self.retain_layers < self.layer_num else len(needed - hot)
             scratch = (scratch_count * self.prefix_len + self.layer_num - 1) // self.layer_num
         elif self.prefix_len:
-            scratch = (len(needed) * self.prefix_len + self.layer_num - 1) // self.layer_num
+            rows = layer_workspace_banks(self.prefix_mode, self.layer_num) * len(needed) * self.prefix_len
+            scratch = (rows + self.layer_num - 1) // self.layer_num
 
         def required():
             return private + adapters + max(sum(before.values()), sum(after.values())) + scratch

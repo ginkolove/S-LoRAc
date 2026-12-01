@@ -27,10 +27,10 @@ class LowRAPrefixCacheEntry:
 
 
 class LowRAStaticPrefixStore:
-    """Static BaseKV/MiniKV storage for LowRA.
+    """Shared BaseKV and resident MiniKV layers for LowRA.
 
-    The tensors are intentionally zero-initialized in this phase. Shapes use
-    TP-local K/V dimensions.
+    BaseKV uses TP-local K/V dimensions. A pooled BaseKV can be a dense view
+    or a set of physical rows addressed by base_slot_ids.
     """
 
     def __init__(
@@ -44,6 +44,11 @@ class LowRAStaticPrefixStore:
         head_dim: int,
         dtype: torch.dtype = torch.float16,
         device: str = "cuda",
+        *,
+        first_mini_layer_only: bool = False,
+        resident_mini_layers: Optional[int] = None,
+        base_pool=None,
+        dynamic_base=False,
     ):
         self.prefix_len = int(prefix_len)
         self.lora_dirs = list(lora_dirs)
@@ -66,29 +71,26 @@ class LowRAStaticPrefixStore:
             self.rank_ranges.append((rank_cursor, rank_cursor + rank))
             rank_cursor += rank
 
-        self.base_k = [
-            torch.zeros(
-                (self.prefix_len, self.tp_k_head_num, self.head_dim),
-                dtype=dtype,
-                device=device,
-            )
-            for _ in range(self.layer_num)
-        ]
-        self.base_v = [
-            torch.zeros(
-                (self.prefix_len, self.tp_v_head_num, self.head_dim),
-                dtype=dtype,
-                device=device,
-            )
-            for _ in range(self.layer_num)
-        ]
+        self.base_slot_ids = None
+        if dynamic_base:
+            self.base_k, self.base_v, self.base_slot_ids = base_pool.alloc_dynamic_base_prefix(self.prefix_len)
+        elif base_pool is None:
+            self.base_k = [torch.zeros((self.prefix_len, self.tp_k_head_num, self.head_dim),
+                                       dtype=dtype, device=device) for _ in range(self.layer_num)]
+            self.base_v = [torch.zeros((self.prefix_len, self.tp_v_head_num, self.head_dim),
+                                       dtype=dtype, device=device) for _ in range(self.layer_num)]
+        else:
+            self.base_k, self.base_v = base_pool.reserve_base_prefix(self.prefix_len)
+        resident_layers = resident_mini_layers
+        if resident_layers is None:
+            resident_layers = 1 if first_mini_layer_only else self.layer_num
         self.mini_k = [
             torch.zeros((self.prefix_len, self.total_rank), dtype=dtype, device=device)
-            for _ in range(self.layer_num)
+            for _ in range(resident_layers)
         ]
         self.mini_v = [
             torch.zeros((self.prefix_len, self.total_rank), dtype=dtype, device=device)
-            for _ in range(self.layer_num)
+            for _ in range(resident_layers)
         ]
 
     @staticmethod

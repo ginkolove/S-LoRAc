@@ -11,6 +11,7 @@ CHAMELEON_SCHEMA = "lmsys-chameleon-poisson-v1"
 CHAMELEON_RANKS = (16, 32, 64)
 HF_PROFILE = "hf-llama7b"
 PROFILE_SCHEMAS = {"maf": SCHEMA, "chameleon": CHAMELEON_SCHEMA, HF_PROFILE: "lmsys-hf-llama7b-poisson-v1"}
+MAF_MAPPINGS = {"block-round-robin": "maf_block_round_robin", "top-n": "maf_top_n_functions"}
 # Exact configured base, one public LoRA repository per vote, conditional on these ranks.
 HF_REPO_COUNTS = {8: 147, 16: 81, 32: 32, 64: 63}
 
@@ -81,6 +82,17 @@ def load_trace(path):
     build_profile = {"chameleon": chameleon_profile, HF_PROFILE: hf_profile}.get(profile)
     if build_profile and trace.get(profile) != build_profile(config["num_adapters"]):
         raise ValueError("invalid %s rank or popularity map" % profile)
+    if profile == "maf" and config.get("adapter_distribution") == MAF_MAPPINGS["top-n"]:
+        maf = trace["maf"]
+        keys = [tuple(row["function_key"]) for row in maf["top_functions"]]
+        counts = [row["invocations"] for row in maf["top_functions"]]
+        total = sum(counts)
+        if (len(keys) != config["num_adapters"] or len(set(keys)) != len(keys)
+                or any(type(n) is not int or n <= 0 for n in counts)
+                or list(zip(counts, keys)) != sorted(zip(counts, keys), key=lambda item: (-item[0], item[1]))
+                or counts != maf["adapter_loads"] or total != maf["total_invocations"]
+                or maf["adapter_probabilities"] != [n / total for n in counts]):
+            raise ValueError("invalid one-function-per-adapter MAF top-N profile")
     if type(config["seed"]) is not int or config["seed"] < 0:
         raise ValueError("invalid trace seed")
     if not trace["requests"]:
@@ -114,6 +126,9 @@ def validate_run(trace, args):
     profile = trace_profile(trace)
     if getattr(args, "adapter_profile", None) not in (None, profile):
         raise ValueError("frozen trace disagrees with --adapter-profile; use a fresh output directory")
+    mapping = getattr(args, "maf_mapping", None)
+    if mapping and (profile != "maf" or config.get("adapter_distribution") != MAF_MAPPINGS[mapping]):
+        raise ValueError("frozen trace disagrees with --maf-mapping")
     if getattr(args, "data_seed", None) is not None and config.get("data_seed") != args.data_seed:
         raise ValueError("workload trace disagrees with --data-seed; use a fresh output directory")
     for key in ("num_adapters", "prefix_len", "max_context_len", "duration"):

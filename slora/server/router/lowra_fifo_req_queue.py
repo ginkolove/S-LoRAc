@@ -1,7 +1,10 @@
 import numpy as np
 
 from .req_queue import ReqQueue
-from slora.common.prefix_modes import FULL_REPREFILL, LAYER_RETAINED, normalize_prefix_mode
+from slora.common.prefix_modes import (
+    FULL_REPREFILL, LAYER_RETAINED, LAYER_SERIAL_BINGXING, layer_workspace_banks, mini_kv_slots,
+    normalize_prefix_mode,
+)
 
 
 class LowRAFIFOReqQueue(ReqQueue):
@@ -9,7 +12,7 @@ class LowRAFIFOReqQueue(ReqQueue):
 
     def __init__(self, max_total_tokens, batch_max_tokens, running_max_req_size,
                  prefix_len, prefix_mode=FULL_REPREFILL, layer_num=1, workspace_lora_limit=None,
-                 retain_layers=0, retain_top_k=None, pinned_lora_dirs=()):
+                 retain_layers=0, retain_top_k=None, pinned_lora_dirs=(), mini_slot_width=None):
         super().__init__(max_total_tokens, batch_max_tokens, running_max_req_size)
         if layer_num <= 0:
             raise ValueError("layer_num must be positive")
@@ -17,6 +20,7 @@ class LowRAFIFOReqQueue(ReqQueue):
         self.prefix_mode = normalize_prefix_mode(prefix_mode)
         self.layer_num = layer_num
         self.workspace_lora_limit = workspace_lora_limit
+        self.mini_slot_width = mini_slot_width
         if not 0 <= retain_layers <= layer_num:
             raise ValueError("retain_layers must be between zero and layer_num")
         if retain_layers and self.prefix_mode != LAYER_RETAINED:
@@ -51,7 +55,8 @@ class LowRAFIFOReqQueue(ReqQueue):
         if self.prefix_mode != FULL_REPREFILL:
             if self.workspace_lora_limit is not None and len(self.prefixes) > self.workspace_lora_limit:
                 return False
-            prefix_tokens = (prefix_tokens + self.layer_num - 1) // self.layer_num
+            rows = layer_workspace_banks(self.prefix_mode, self.layer_num) * prefix_tokens
+            prefix_tokens = (rows + self.layer_num - 1) // self.layer_num
             if self.prefix_mode == LAYER_RETAINED:
                 # Persistent packing rounds separately for each unique adapter.
                 retained_slots = (self.prefix_len * self.retain_layers + self.layer_num - 1) // self.layer_num
@@ -67,6 +72,8 @@ class LowRAFIFOReqQueue(ReqQueue):
                 prefix_tokens = (scratch_count * self.prefix_len + self.layer_num - 1) // self.layer_num
                 prefix_tokens += hot_count * retained_slots
         required = private_peak + self.adapter_size + prefix_tokens
+        if self.prefix_mode == LAYER_SERIAL_BINGXING:
+            required += sum(mini_kv_slots(self.prefix_len, lora_ranks[d], self.mini_slot_width) for d in self.prefixes)
         if self.prefix_mode == LAYER_RETAINED:
             state = self.prefix_cache_state
             # Active prefixes are already budgeted above; inactive pinned prefixes

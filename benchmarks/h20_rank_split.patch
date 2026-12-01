@@ -17,9 +17,9 @@
  _ALIASES = {mode: mode for mode in PREFIX_MODES}
 --- a/slora/server/router/online_req_queue.py
 +++ b/slora/server/router/online_req_queue.py
-@@ -11,7 +11,7 @@
- from ..io_struct import Batch
+@@ -12,7 +12,7 @@
  from .req_queue import ReqQueue
+ from .full_reprefill_req_queue import private_or_mini_peak
  from slora.common.prefix_modes import (
 -    FULL_REPREFILL, FULL_PREFIX_CACHE_MODES, PREFILL_BUILD_MODES, LAYER_RETAINED, normalize_prefix_mode,
 +    FULL_REPREFILL, FULL_PREFIX_CACHE_MODES, PREFILL_BUILD_MODES, LAYER_RETAINED, RANK_SPLIT_LIMITS, normalize_prefix_mode,
@@ -34,10 +34,10 @@
          scratch = 0
          after = dict(sizes)
          before = dict(sizes)
-@@ -67,6 +68,15 @@
-             for directory in cached | needed:
-                 before[directory] = after[directory] = self.prefix_len
-             prefix_build_tokens = len({r.adapter_dir for r in selected} - cached) * self.prefix_len
+@@ -73,6 +73,15 @@
+             prefix_build_tokens = len(misses) * self.prefix_len
+             private = private_or_mini_peak(private, running, misses, self.prefix_len,
+                                            lora_ranks, self.mini_slot_width, self.full_reconstruct_layout)
 +        elif self.prefix_len and self.prefix_mode in RANK_SPLIT_LIMITS:
 +            limit = RANK_SPLIT_LIMITS[self.prefix_mode]
 +            full = {d for d in needed if lora_ranks[d] > limit}
@@ -61,20 +61,20 @@
      def generate_new_batch(self, current_batch, lora_ranks):
 --- a/slora/server/router/model_infer/model_rpc.py
 +++ b/slora/server/router/model_infer/model_rpc.py
-@@ -31,7 +31,8 @@
- from slora.common.full_reconstruct import FullReconstructPrefixKVCache, FullReconstructRuntime
+@@ -33,7 +33,8 @@
+                                            create_full_reconstruct_runtime, create_prefix_store)
  from slora.common.lowra_retained import RetainedPrefixKVCache, RetainedLayerRuntime
  from slora.common.lowra_adaptive import AdaptivePrefixKVCache, AdaptiveLayerRuntime
 -from slora.common.prefix_modes import FULL_REPREFILL, FULL_RECONSTRUCT, LAYER_RETAINED, LAYER_ADAPTIVE, normalize_prefix_mode
 +from slora.common.h20_rank_split_runtime import RankSplitCache, RankSplitRuntime
 +from slora.common.prefix_modes import FULL_REPREFILL, FULL_RECONSTRUCT, RANK_SPLIT_LIMITS, LAYER_RETAINED, LAYER_ADAPTIVE, normalize_prefix_mode
  from slora.common.prefix_modes import ACTIVE_REPREFILL, CPU_PIN_COUNTS, CPU_MODES
+ from slora.common.prefix_modes import PACKED_V1CACHE_LAYOUTS, V1CACHE_LAYOUTS
  from slora.common.prefix_source_cache import ActivePrefixCache, HostPrefixBank
- from slora.utils.infer_utils import set_random_seed
-@@ -203,6 +204,13 @@
-                     pinned_lora_dirs=list(lora_rank_map)[:getattr(input_params, "lowra_pin_hot_adapters", 0)])
-                 self.lowra_runtime = FullReconstructRuntime(
-                     static_store, self.model.mem_manager, self.lowra_prefix_cache)
+@@ -205,6 +205,13 @@
+                 self.lowra_runtime = create_full_reconstruct_runtime(
+                     layout, static_store, self.model.mem_manager, self.lowra_prefix_cache,
+                     kv_b_first=getattr(input_params, "streamed_kv_b_first", False))
 +            elif input_params.lowra_prefix_mode in RANK_SPLIT_LIMITS:
 +                mode = input_params.lowra_prefix_mode
 +                self.lowra_prefix_cache = RankSplitCache(
@@ -87,14 +87,14 @@
                  self.lowra_runtime = AdaptiveLayerRuntime(
 --- a/slora/server/router/manager.py
 +++ b/slora/server/router/manager.py
-@@ -35,7 +35,7 @@
+@@ -36,7 +36,7 @@
  from slora.server.router.adaptive_req_queue import AdaptiveReqQueue
  from slora.common.space_plan_config import space_plan_options
  from slora.common.full_reprefill import FULL_REPREFILL_MODES, FULL_PREFIX_CACHE_MODES
 -from slora.common.prefix_modes import ACTIVE_REPREFILL, CPU_MODES, CPU_FIXED_R64, CPU_PIN_COUNTS, FULL_REPREFILL, FULL_RECONSTRUCT, LAYER_RETAINED, LAYER_ADAPTIVE, normalize_prefix_mode
 +from slora.common.prefix_modes import ACTIVE_REPREFILL, CPU_MODES, CPU_FIXED_R64, CPU_PIN_COUNTS, FULL_REPREFILL, FULL_RECONSTRUCT, RANK_SPLIT_LIMITS, LAYER_RETAINED, LAYER_ADAPTIVE, normalize_prefix_mode
  from slora.common.service_cycles import ServiceCycleRecorder
- 
+ from slora.common.prefix_modes import CPU_FULL_UPLOAD_LAYOUTS, PINGPONG_LAYOUTS, STREAMED_RECONSTRUCT_LAYOUTS
  
 @@ -190,6 +190,9 @@
              elif self.input_params.lowra_prefix_mode == FULL_RECONSTRUCT:
@@ -118,10 +118,10 @@
 --- a/slora/server/input_params.py
 +++ b/slora/server/input_params.py
 @@ -1,4 +1,4 @@
--from slora.common.prefix_modes import CPU_MODES, FULL_REPREFILL, LAYER_SERIAL, LAYER_PREFETCH, LAYER_RETAINED, LAYER_ADAPTIVE, normalize_prefix_mode
-+from slora.common.prefix_modes import CPU_MODES, RANK_SPLIT_LIMITS, FULL_REPREFILL, LAYER_SERIAL, LAYER_PREFETCH, LAYER_RETAINED, LAYER_ADAPTIVE, normalize_prefix_mode
+-from slora.common.prefix_modes import CPU_MODES, FULL_REPREFILL, FULL_RECONSTRUCT, FULL_RECONSTRUCT_LAYOUTS, LAYER_SERIAL, LAYER_PREFETCH, LAYER_RETAINED, LAYER_ADAPTIVE, normalize_prefix_mode
++from slora.common.prefix_modes import CPU_MODES, RANK_SPLIT_LIMITS, FULL_REPREFILL, FULL_RECONSTRUCT, FULL_RECONSTRUCT_LAYOUTS, LAYER_SERIAL, LAYER_PREFETCH, LAYER_RETAINED, LAYER_ADAPTIVE, normalize_prefix_mode
  from slora.common.space_plan_config import SpacePlanConfig
- 
+ from slora.common.prefix_modes import B_FIRST_LAYOUTS, STREAMED_RECONSTRUCT_LAYOUTS
  
 @@ -121,6 +121,11 @@
                  not enable_lowra or scheduler != "online" or lowra_retain_layers
@@ -207,22 +207,18 @@
 -    FULL_REPREFILL, FULL_RECONSTRUCT, LAYER_SERIAL, LAYER_RETAINED, LAYER_PREFETCH, LAYER_ADAPTIVE,
 +    FULL_REPREFILL, FULL_RECONSTRUCT, RANK_SPLIT_LIMITS, LAYER_SERIAL, LAYER_RETAINED, LAYER_PREFETCH, LAYER_ADAPTIVE,
      CPU_MODES, CPU_FIXED, CPU_FIXED_R64, CPU_PIN_COUNTS, ACTIVE_REPREFILL, FULL_REPREFILL_MODES, PREFILL_BUILD_MODES, PREFIX_MODES,
-     normalize_prefix_mode,
+     normalize_prefix_mode, STREAMED_RECONSTRUCT_LAYOUTS, B_FIRST_LAYOUTS,
  )
-@@ -616,6 +616,9 @@
-                                                     "slora/common/prefix_source_cache.py",
-                                                     "slora/common/full_reconstruct.py",
+@@ -710,6 +710,8 @@
+                                                     "slora/common/mem_allocator.py",
+                                                     "slora/server/router/online_req_queue.py",
                                                      "slora/common/lowra_layer_runtime.py",
 +                                                    "slora/common/h20_rank_split_runtime.py",
 +                                                    "slora/common/prefix_modes.py",
-+                                                    "slora/server/router/online_req_queue.py",
                                                      "slora/common/lowra_reconstruct_kv.py",
                                                      "slora/common/lowra_reconstruct.py",
                                                      "slora/common/lowra_reconstruct_bounded.py",
-@@ -804,9 +807,12 @@
-     if args.cpu_prefix_pool_gb is not None and (
-             args.cpu_prefix_pool_gb <= 0 or args.mode not in CPU_MODES or not args.dummy or args.generation_mode != "trace"):
-         parser.error("--cpu-prefix-pool-gb requires a positive cap, a CPU prefix mode, --dummy and --generation-mode trace")
+@@ -807,6 +810,9 @@
 -    if args.reuse_next_reconstructed and (args.mode != FULL_RECONSTRUCT or args.pin_hot_adapters
 +    if args.reuse_next_reconstructed and (args.mode not in (FULL_RECONSTRUCT, *RANK_SPLIT_LIMITS) or args.pin_hot_adapters
                                            or args.scheduler != "online"):
