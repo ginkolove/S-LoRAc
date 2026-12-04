@@ -83,7 +83,7 @@ def parse_args():
     return args
 
 
-def build_server(args):
+def build_server(args, *, dummy_adapters=False, performance_long_context=False):
     args.mode = normalize_prefix_mode(args.mode)
     import torch
     from slora.common.configs.config import setting
@@ -117,7 +117,7 @@ def build_server(args):
         raise ValueError("S-LoRA packed adapters currently require MHA")
     logical_len = args.prefix_len + args.query_len + args.output_len
     context = config.get("max_sequence_length", config.get("max_position_embeddings", 2048))
-    if logical_len > context:
+    if logical_len > context and not performance_long_context:
         raise ValueError("prefix + query + output exceeds the model context limit")
     setting["max_req_total_len"] = logical_len
     layers = config["num_hidden_layers"]
@@ -153,8 +153,10 @@ def build_server(args):
         model = LlamaTpPartModel(0, 1, args.model_dir, persistent + prefix_budget,
                                 mem_adapter_size=0, dummy=args.dummy,
                                 dynamic_layer_workspace=not full)
+    if performance_long_context and logical_len > min(len(model._cos_cached), len(model._sin_cached)):
+        raise ValueError("the requested performance workload exceeds the model's RoPE tables")
     dirs = ["%s-%s" % (args.adapter_base, i) for i in range(args.num_adapters)]
-    adapters = [LoraTpPartAdapter(0, 1, directory, config, swap=True, dummy=args.dummy,
+    adapters = [LoraTpPartAdapter(0, 1, directory, config, swap=True, dummy=args.dummy or dummy_adapters,
                                   v1cache_packed=layout in PACKED_V1CACHE_LAYOUTS,
                                   compact_dummy_host=layout in POOLED_MINI_LAYOUTS)
                 for directory in dirs]
@@ -258,7 +260,13 @@ def build_server(args):
     return server, profiler, requests, config
 
 
-def run_round(server, profiler, requests, output_len):
+def _decode_residency_counters(server):
+    runtime = server.lowra_runtime
+    return (runtime.mini_h2d_bytes, runtime.weight_h2d_bytes,
+            getattr(server.lowra_prefix_cache, "prefix_reconstruct_builds", 0))
+
+
+def run_round(server, profiler, requests, output_len, *, require_resident_decode=False):
     import torch
     from slora.common.streamed_reconstruct import StreamedFullReconstructRuntime
     from slora.common.cpu_baseline import CpuBaselineFullReconstructRuntime
@@ -288,12 +296,20 @@ def run_round(server, profiler, requests, output_len):
                            sampling_param=dict(request["sampling_param"])) for request in requests]
     server.exposed_add_batch("profile", round_requests, "fp16")
     server.exposed_prefill_batch("profile")
+    if require_resident_decode:
+        cache = server.lowra_prefix_cache
+        if cache is not None and any(req["adapter_dir"] not in cache.entries for req in requests):
+            raise RuntimeError("full prefixes must be resident before decode")
+        before_decode = _decode_residency_counters(server)
+        torch.cuda.synchronize()
     prefill_end.record()
     for step in range(output_len - 1):
         profiler.phase = "decode_%s" % step
         server.exposed_decode_batch("profile")
     finish.record()
     finish.synchronize()
+    if require_resident_decode and _decode_residency_counters(server) != before_decode:
+        raise RuntimeError("warm decode triggered a prefix build or a MiniKV/weight upload")
     wall_ms = (time.perf_counter() - wall_start) * 1000
     result = dict(prefill_ms=start.elapsed_time(prefill_end),
                   decode_ms=prefill_end.elapsed_time(finish),
