@@ -40,8 +40,10 @@ from slora.common.prefix_modes import (
 from slora.common.space_plan_config import add_space_plan_arguments, space_plan_command, space_plan_options
 from benchmarks.saturation_cycles import decode_cache_entries, summarize_cycles
 from slora.common.prefix_modes import (
-    ATTENTIONSTORE_MODES, HOST_PREFIX_MODES, IMPRESS, LAYER_SERIAL_ATTENTIONSTORE,
+    ATTENTIONSTORE, ATTENTIONSTORE_MODES, HCACHE, HOST_PREFIX_MODES, IMPRESS, LAYER_SERIAL_ATTENTIONSTORE,
+    DEFAULT_FULLPREFIX_BUFFER_LAYERS, FULLPREFIX_V0, add_dummy_lora_host_argument,
     add_impress_read_argument, add_full_reconstruct_layout_argument,
+    add_prefix_ssd_argument, validate_host_prefix_cap,
 )
 from benchmarks.lmsys_maf_trace import (
     HF_PROFILE, MAF_MAPPINGS, PROFILE_SCHEMAS, hf_rank_counts, hf_adapter_layout, trace_profile, load_trace,
@@ -507,6 +509,10 @@ def server_command(args, stats_path):
         command.extend(["--cpu-prefix-token-id", str(args.prompt_token_id)])
         if getattr(args, "cpu_prefix_pool_gb", None) is not None:
             command.extend(["--cpu-prefix-pool-gb", str(args.cpu_prefix_pool_gb)])
+        if getattr(args, "prefix_ssd_dir", None) is not None:
+            command.extend(["--prefix-ssd-dir", args.prefix_ssd_dir])
+        if getattr(args, "hcache_share_ssd", False):
+            command.append("--hcache-share-ssd")
     if args.mode == IMPRESS and getattr(args, "impress_read_percent", None) is not None:
         command.extend(["--impress-read-percent", str(args.impress_read_percent)])
     if args.mode in CPU_PIN_COUNTS:
@@ -515,6 +521,9 @@ def server_command(args, stats_path):
         command.append("--reuse-next-reconstructed")
     if getattr(args, "full_reconstruct_layout", "resident") != "resident":
         command.extend(["--full-reconstruct-layout", args.full_reconstruct_layout])
+        if args.full_reconstruct_layout == FULLPREFIX_V0:
+            depth = getattr(args, "fullprefix_buffer_layers", DEFAULT_FULLPREFIX_BUFFER_LAYERS)
+            command.extend(["--fullprefix-buffer-layers", str(depth)])
         if getattr(args, "streamed_kv_b_first", False):
             command.append("--streamed-kv-b-first")
     for directory in adapter_dirs_for_run(args):
@@ -523,6 +532,8 @@ def server_command(args, stats_path):
         command.append("--dummy")
     elif getattr(args, "dummy_adapters", False):
         command.append("--dummy-adapters")
+    if getattr(args, "dummy_lora_host_gib", None) is not None:
+        command.extend(["--dummy-lora-host-gib", str(args.dummy_lora_host_gib)])
     return command
 
 
@@ -665,7 +676,7 @@ async def finalize_point(point, output, label, server, process, *, reset_timeout
         for field, value in worker_stats.items():
             if field in transfer_fields or field.startswith((
                     "toppings_", "v1cache_jenga_", "v1cache_jenga1_", "v1cache_jenga2_", "layer_serial_bingxing_",
-                    "layer_serial_attentionstore_")):
+                    "layer_serial_attentionstore_", "fullprefix_v0_")):
                 point["runtime"][field] = value
         counters = worker_stats.get("prefix_access_before")
         if counters is not None:
@@ -777,7 +788,12 @@ async def run_suite(args):
                           "--format=csv"], capture_output=True, text=True, check=False)
     write_json(manifest_path, dict(config={key: str(value) if isinstance(value, Path) else value
                                          for key, value in vars(args).items()},
-                                   prefix_source=("ordinary_lora_prefill" if args.mode in PREFILL_BUILD_MODES
+                                   prefix_source=("hcache_shared_ssd_spill" if args.hcache_share_ssd
+                                                  else "hcache_ssd" if args.mode == HCACHE and args.cpu_prefix_pool_gb == 0
+                                                  else "hcache_dram_ssd" if args.mode == HCACHE and args.prefix_ssd_dir is not None
+                                                  else "hcache_dram" if args.mode == HCACHE
+                                                  else "shared_ssd_spill" if args.prefix_ssd_dir is not None
+                                                  else "ordinary_lora_prefill" if args.mode in PREFILL_BUILD_MODES
                                                   else "attentionstore_dram" if args.mode in ATTENTIONSTORE_MODES
                                                   else "bounded_host_kv_replay" if args.cpu_prefix_pool_gb is not None
                                                   else "prefilled_host_kv" if args.mode in CPU_MODES
@@ -791,10 +807,14 @@ async def run_suite(args):
                                        for name in ("slora/models/lowra/decode_attention.py",
                                                     "slora/models/lowra/prefix_attention.py",
                                                     "slora/models/peft/lora_unordered_batch_infer.py",
+                                                    *(("slora/models/peft/dummy_lora_pool.py", "slora/models/peft/lora_adapter.py")
+                                                      if args.dummy_lora_host_gib is not None else ()),
                                                     "slora/common/prefix_indices.py",
                                                     "slora/common/full_reprefill.py",
                                                     "slora/common/prefix_source_cache.py",
-                                                    *(("slora/common/attentionstore.py",) if args.mode in ATTENTIONSTORE_MODES else ()),
+                                                    *(("slora/common/hcache.py",) if args.mode == HCACHE else ()),
+                                                    *(("slora/common/attentionstore.py",) if args.mode in (*ATTENTIONSTORE_MODES, IMPRESS) else ()),
+                                                    *(("slora/common/ssd_prefix.py",) if args.prefix_ssd_dir is not None else ()),
                                                     *(("slora/common/layer_serial_attentionstore.py",)
                                                       if args.mode == LAYER_SERIAL_ATTENTIONSTORE else ()),
                                                     *(("slora/common/layer_serial_bingxing.py",)
@@ -802,6 +822,8 @@ async def run_suite(args):
                                                     "slora/common/full_reconstruct.py",
                                                     "slora/common/prefix_modes.py",
                                                     "slora/common/cpu_baseline.py",
+                                                    *(("slora/common/fullprefix_v0.py",)
+                                                      if args.full_reconstruct_layout == FULLPREFIX_V0 else ()),
                                                     "slora/common/toppings.py",
                                                     "slora/common/mem_allocator.py",
                                                     "slora/server/router/online_req_queue.py",
@@ -943,7 +965,7 @@ async def run_suite(args):
     print("Finished: %s" % (output / "summary.json"), flush=True)
 
 
-def parse_args():
+def parse_args(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--mode", type=normalize_prefix_mode,
                         choices=PREFIX_MODES, required=True)
@@ -951,10 +973,11 @@ def parse_args():
                         help="Send identical prefix+query HTTP inputs even for MiniKV modes.")
     parser.add_argument("--reuse-next-reconstructed", action="store_true")
     parser.add_argument("--cpu-prefix-pool-gb", type=int,
-                        help="Cap physical host prefix KV in decimal GB. AttentionStore sizes its bank "
-                             "automatically by default. Impress also supports a real base with dummy "
+                        help="Cap resident prefix data in decimal GB. HCache stores per-adapter hidden states. "
+                             "AttentionStore sizes its bank automatically by default. Impress also supports a real base with dummy "
                              "adapters in fixed-output replay.")
     add_impress_read_argument(parser)
+    add_prefix_ssd_argument(parser)
     add_full_reconstruct_layout_argument(parser)
     parser.add_argument("--retain-layers", type=int, default=0,
                         help="First K prefix layers retained per active adapter in minikv-layer_retained.")
@@ -1026,9 +1049,12 @@ def parse_args():
     parser.add_argument("--output-dir", type=Path, required=True)
     parser.add_argument("--dummy", action="store_true")
     parser.add_argument("--dummy-adapters", action="store_true", help="Use generated LoRA weights with the local base checkpoint.")
+    add_dummy_lora_host_argument(parser)
     parser.add_argument("--maf-mapping", choices=MAF_MAPPINGS, help="Require this MAF mapping in the frozen trace.")
     add_space_plan_arguments(parser)
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
+    if args.dummy_lora_host_gib is not None and (args.dummy_lora_host_gib <= 0 or not (args.dummy or args.dummy_adapters)):
+        parser.error("--dummy-lora-host-gib requires a positive GiB limit and --dummy or --dummy-adapters")
     if (args.full_reconstruct_layout in B_FIRST_LAYOUTS or
             (args.full_reconstruct_layout == "streamed" and os.environ.get("SLORA_STREAMED_KV_B_FIRST") == "1")):
         args.streamed_kv_b_first = True
@@ -1044,6 +1070,10 @@ def parse_args():
         parser.error(f"--full-reconstruct-layout {args.full_reconstruct_layout} requires --mode minikv-full_reconstruct")
     if args.impress_read_percent is not None and args.mode != IMPRESS:
         parser.error("--impress-read-percent requires --mode impress")
+    if args.prefix_ssd_dir is not None and args.mode not in (ATTENTIONSTORE, IMPRESS, HCACHE):
+        parser.error("--prefix-ssd-dir requires --mode attentionstore, impress or hcache")
+    if args.hcache_share_ssd and (args.mode != HCACHE or args.prefix_ssd_dir is None):
+        parser.error("--hcache-share-ssd requires --mode hcache and --prefix-ssd-dir")
     if args.adapter_profile and not args.workload_trace:
         parser.error("--adapter-profile requires --workload-trace")
     if args.maf_mapping and not args.workload_trace:
@@ -1051,11 +1081,13 @@ def parse_args():
     if args.data_seed is not None and (args.data_seed < 0 or not args.workload_trace):
         parser.error("--data-seed requires a frozen workload trace and a nonnegative seed")
     if args.cpu_prefix_pool_gb is not None:
-        if args.cpu_prefix_pool_gb <= 0 or args.mode not in HOST_PREFIX_MODES:
-            parser.error("--cpu-prefix-pool-gb requires a positive cap and a CPU prefix mode")
+        try:
+            validate_host_prefix_cap(args.mode, args.cpu_prefix_pool_gb, args.prefix_ssd_dir)
+        except ValueError as exc:
+            parser.error(str(exc))
         dummy_replay = args.dummy or (args.mode == IMPRESS and args.dummy_adapters)
-        if args.mode not in ATTENTIONSTORE_MODES and (not dummy_replay or args.generation_mode != "trace"):
-            parser.error("--cpu-prefix-pool-gb outside attentionstore requires fixed-output dummy replay "
+        if args.mode not in (*ATTENTIONSTORE_MODES, HCACHE) and (not dummy_replay or args.generation_mode != "trace"):
+            parser.error("--cpu-prefix-pool-gb outside attentionstore/hcache requires fixed-output dummy replay "
                          "or impress with --dummy-adapters --generation-mode trace")
     if args.reuse_next_reconstructed and (args.mode != FULL_RECONSTRUCT or args.pin_hot_adapters
                                           or args.scheduler != "online"):

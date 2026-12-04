@@ -14,7 +14,7 @@ from slora.common.mem_allocator import MemoryAllocator
 from slora.common.prefix_modes import (
     CPU_BASELINE, CPU_ZERO, PACKED_V1CACHE_LAYOUTS, PINGPONG_LAYOUTS, POOLED_MINI_LAYOUTS,
     DYNAMIC_BASE_LAYOUTS, TOPPINGS_LAYOUTS, TOPPINGS, TOPPINGS_JENGA, TOPPINGS_ONE,
-    V1CACHE_JENGA, V1CACHE_JENGA1, V1CACHE_JENGA2, mini_kv_slots,
+    FULLPREFIX_V0, V1CACHE_JENGA, V1CACHE_JENGA1, V1CACHE_JENGA2, mini_kv_slots,
 )
 from slora.common.streamed_reconstruct import (
     StreamedFullReconstructRuntime, StreamedPrefixStore, _WeightQueue, _pending_uploads, _prefill_blocks,
@@ -394,7 +394,7 @@ class StreamedReconstructionTests(unittest.TestCase):
         self._check_logits(64, 201, (("resident", False), ("v1cache", True), (CPU_BASELINE, False),
                                      (CPU_ZERO, False), (TOPPINGS, False), (TOPPINGS_ONE, False),
                                      (V1CACHE_JENGA, True), (V1CACHE_JENGA1, True), (V1CACHE_JENGA2, True),
-                                     (TOPPINGS_JENGA, False)))
+                                     (TOPPINGS_JENGA, False), (FULLPREFIX_V0, True)))
 
     def test_rank128_long_batched_prefill_logits_match_resident(self):
         self._check_logits(128, 201, (("resident", False), (CPU_BASELINE, False),
@@ -432,7 +432,7 @@ class StreamedReconstructionTests(unittest.TestCase):
             stats = server.exposed_reset_lowra_runtime()
             self.assertEqual(stats["free_slots_after"] + stats.get("base_prefix_slots", 0), stats["total_slots"])
             if layout in POOLED_MINI_LAYOUTS:
-                self.assertEqual(stats["base_prefix_slots"], args.prefix_len)
+                self.assertEqual(stats["base_prefix_slots"], 0 if layout == FULLPREFIX_V0 else args.prefix_len)
                 self.assertGreater(stats[layout.replace("-", "_") + "_weight_h2d_bytes"], 0)
                 count = mini_kv_slots(args.prefix_len, rank, server.model.mem_manager.cell_size, layout)
                 self.assertEqual(stats[layout.replace("-", "_") + "_peak_mini_slots"], args.unique_loras * count)

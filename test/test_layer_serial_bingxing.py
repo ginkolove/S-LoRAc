@@ -15,6 +15,19 @@ from test_online_scheduler import request
 
 
 class LayerSerialBingxingTests(unittest.TestCase):
+    def test_small_rank_profiles_require_a_matching_batch_and_respect_worker_overrides(self):
+        from slora.common.lowra_layer_runtime import paged_bounded_options
+
+        store = SimpleNamespace(lora_ranks={"a": 8, "b": 16})
+        for rank, directory, other in ((8, "a", "b"), (16, "b", "a")):
+            runtime = SimpleNamespace(static_store=store, reconstruction_rank=rank)
+            for batch in ([other], [directory, other]):
+                options = paged_bounded_options(runtime, batch, None, default_workers=120)
+                self.assertEqual(options, dict(paged_workers=(120, 120), uniform_mini_rank=len(batch) == 1,
+                                               paged_tuning_rank=64))
+            options = paged_bounded_options(runtime, [directory], 13)
+            self.assertEqual(options, dict(paged_workers=(13, 13), uniform_mini_rank=True, paged_tuning_rank=rank))
+
     def test_admission_charges_all_active_mini_pages_once_on_both_schedulers(self):
         ranks = {"a": 3, "b": 7}
         reqs = [request("r0", "a"), request("r1", "a"), request("r2", "b")]
@@ -59,8 +72,11 @@ class LayerSerialBingxingTests(unittest.TestCase):
         default = (64, 12 * sms, 12 * sms)
         rank32 = (32, 6 * sms, 24 * sms)
         cases = [
+            (8, LAYER_SERIAL, "auto", None, None, None),
+            (8, LAYER_SERIAL_BINGXING, None, 8, None, (8, 16 * sms, 24 * sms)),
             (16, LAYER_SERIAL, "auto", None, None, None),
             (16, LAYER_SERIAL_BINGXING, "auto", None, None, None),
+            (16, LAYER_SERIAL_BINGXING, None, 16, None, (16, 24 * sms, 24 * sms)),
             (32, LAYER_SERIAL, "auto", None, None, None),
             (32, LAYER_SERIAL_BINGXING, None, None, None, default),
             (32, LAYER_SERIAL_BINGXING, None, 32, None, rank32),
@@ -100,12 +116,16 @@ class LayerSerialBingxingTests(unittest.TestCase):
                         self.assertEqual(stats["reconstruction_kernel"], "bounded")
                         self.assertEqual(stats["reconstruction_workers"], k if k == v else None)
                         self.assertEqual(stats["reconstruction_profile"], dict(rank=expected_rank, k_workers=k, v_workers=v))
-                        if rank == 32:
+                        if rank in (8, 16, 32):
                             keys = ("BLOCK_P", "BLOCK_N", "BLOCK_R", "num_warps")
                             tiles = {c.kwargs["ROTATE"]: tuple(c.kwargs[key] for key in keys)
                                      for c in launches.call_args_list}
-                            expected_tiles = ({True: (128, 64, 16, 4), False: (64, 256, 32, 8)} if tuning_rank == 32
-                                              else {True: (64, 64, 32, 4), False: (128, 64, 32, 4)})
+                            expected_tiles = {
+                                8: {True: (32, 64, 16, 2), False: (32, 256, 16, 4)},
+                                16: {True: (64, 64, 16, 4), False: (64, 256, 16, 8)},
+                                32: {True: (128, 64, 16, 4), False: (64, 256, 32, 8)},
+                                None: {True: (64, 64, 32, 4), False: (128, 64, 32, 4)},
+                            }[tuning_rank]
                             self.assertEqual(tiles, expected_tiles)
                     self.assertFalse(server.lowra_prefix_cache)
                     self.assertEqual((pool.static_base_slots, pool.base_prefix_slots), (0, 257))

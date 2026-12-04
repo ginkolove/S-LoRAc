@@ -5,7 +5,7 @@ cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.."
 prefix_len=${1:?Pass the prefix length in tokens}
 out=${2:?Pass the output directory for this comparison}
 rank=${3:-64}
-[[ $rank == 32 || $rank == 64 ]] || { echo "Pass 32 or 64 as the optional LoRA rank" >&2; exit 1; }
+[[ $rank =~ ^(8|16|32|64)$ ]] || { echo "Pass 8, 16, 32 or 64 as the optional LoRA rank" >&2; exit 1; }
 py=/home/qlh/miniconda3/envs/slora/bin/python
 trace="$PWD/benchmarks/results/lmsys_maf_topn_13b_p${prefix_len}_r2_t30_seed42/n128/trace.json"
 [[ -s $trace ]] || { printf 'Missing frozen workload: %s\n' "$trace" >&2; exit 1; }

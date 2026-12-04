@@ -7,7 +7,7 @@ from pathlib import Path
 from exp_suite import BASE_MODEL, LORA_DIR
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from slora.common.prefix_modes import (
-    PREFIX_MODES, FULL_RECONSTRUCT, FULL_REPREFILL, LAYER_ADAPTIVE, add_full_reconstruct_layout_argument,
+    PREFIX_MODES, FULLPREFIX_V0, FULL_RECONSTRUCT, FULL_REPREFILL, LAYER_ADAPTIVE, add_full_reconstruct_layout_argument,
     add_reconstruction_arguments, normalize_prefix_mode, resolve_reconstruction_options,
 )
 from slora.common.space_plan_config import add_space_plan_arguments, space_plan_command
@@ -129,6 +129,8 @@ if __name__ == "__main__":
             cmd += f" --lowra-prefix-mode {args.lowra_prefix_mode}"
             if args.full_reconstruct_layout != "resident":
                 cmd += f" --full-reconstruct-layout {args.full_reconstruct_layout}"
+            if args.full_reconstruct_layout == FULLPREFIX_V0:
+                cmd += f" --fullprefix-buffer-layers {args.fullprefix_buffer_layers}"
             if args.streamed_kv_b_first:
                 cmd += " --streamed-kv-b-first"
             if args.lowra_prefix_mode == LAYER_ADAPTIVE:

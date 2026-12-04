@@ -85,6 +85,23 @@ class LoraLayerWeight:
         return
  
 
+    def bind_dummy_host_weights(self, packed, initialize):
+        rank = self.lora_config["r"]
+        hidden = self.network_config["hidden_size"] // self.world_size_
+        projections = "kvqo" if self.v1cache_packed else "qkvo"
+        self.w_combined_home = packed
+        self.offload_from_gpu()
+        # Keep load_dummy_weights' random draw order and the projection indexing of _pack_host_weights.
+        for proj in "qkvo":
+            start = projections.index(proj) * rank
+            for axis, (side, shape) in enumerate((("A", (rank, hidden)), ("B", (hidden, rank)))):
+                matrix = packed[axis, start:start + rank].view(shape)
+                if initialize:
+                    values = torch.rand(shape, dtype=self.data_type_, device="cuda")
+                    matrix.copy_(values.mul_(2).sub_(1).mul_(1e-3))
+                setattr(self, f"{proj}_lora_{side}_home", matrix.T)
+
+
     def load_hf_weights(self, weights, swap=False, dummy=False):
         if dummy:
             self.load_dummy_weights(swap)

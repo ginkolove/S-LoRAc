@@ -7,6 +7,14 @@ import triton.language as tl
 from slora.common.lowra_reconstruct import _load_packed_b, _load_paged_mini
 
 
+# A100 K (RoPE pairs) and V tiles: token rows, columns, reduction width, warps.
+# Rank 8 uses the existing zero mask on the upper half of the FP16 dot tile.
+_SMALL_RANK_PAGED_TILES = {
+    8: ((32, 64, 16, 2), (32, 256, 16, 4)),
+    16: ((64, 64, 16, 4), (64, 256, 16, 8)),
+}
+
+
 @triton.jit
 def _rotate_add_base(BASE, OUT, LOCS, BASE_LOCS, COS, SIN, FIRST_ROW, PAGED_BASE: tl.constexpr,
                      P: tl.constexpr, E: tl.constexpr, D: tl.constexpr,
@@ -195,7 +203,12 @@ def reconstruct_paged_bounded(base, mini, b_buffer, out, metadata, mini_slot_ids
         _prefix_rope_shape(base, out, metadata.prefix_locs, cos, sin, base_slot_ids)
     if not count or first_row == prefix:
         return
-    if tuning_rank == 32:
+    if tuning_rank in _SMALL_RANK_PAGED_TILES and uniform_rank and max_rank == tuning_rank:
+        k_tile, v_tile = _SMALL_RANK_PAGED_TILES[tuning_rank]
+        if width == 4096:
+            v_tile = (32, 128, 16, 4)
+        block_p, block_n, block_r, warps = k_tile if rotate else v_tile
+    elif tuning_rank == 32:
         # The fused K tile counts rotary pairs. V counts ordinary output columns.
         block_p, block_n, block_r, warps = (128, 64, 16, 4) if rotate else (64, 256, 32, 8)
     else:

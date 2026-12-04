@@ -25,7 +25,7 @@ class CpuBaselinePrefixStore(LowRAStaticPrefixStore):
     layout = CPU_BASELINE
     first_host_layer = 0
 
-    def __init__(self, prefix_len, ranks, pool):
+    def __init__(self, prefix_len, ranks, pool, *, base_buffers=None):
         self.mini_slot_counts = {d: mini_kv_slots(prefix_len, r, pool.cell_size, self.layout)
                                  for d, r in ranks.items()}
         # Allocate host sources before taking permanent ownership of pool slots.
@@ -36,7 +36,7 @@ class CpuBaselinePrefixStore(LowRAStaticPrefixStore):
         }
         super().__init__(prefix_len, list(ranks), ranks, pool.layer_num, pool.head_num, pool.head_num,
                          pool.head_dim, base_pool=pool, resident_mini_layers=0,
-                         dynamic_base=self.layout in DYNAMIC_BASE_LAYOUTS)
+                         dynamic_base=self.layout in DYNAMIC_BASE_LAYOUTS, base_buffers=base_buffers)
 
     def upload_mini(self, directory, slots, pool):
         return self.upload_mini_layers(directory, contiguous_slot_runs(slots), pool, range(self.layer_num))
@@ -191,7 +191,7 @@ class V1cacheJengaFullReconstructRuntime(LayerPrefetchMixin, CpuBaselineFullReco
             full_reconstruct_layout=static_store.layout)
         self.reconstruction_workers = reconstruction_workers
         super().__init__(static_store, mem_manager, cache, profiler)
-        self.copy_stream = torch.cuda.Stream(device=static_store.base_k[0].device)
+        self.copy_stream = torch.cuda.Stream(device=mem_manager.key_buffer[0].device)
 
     def reset_transfer_stats(self):
         self._toggle_io_capture()
@@ -212,17 +212,25 @@ class V1cacheJengaFullReconstructRuntime(LayerPrefetchMixin, CpuBaselineFullReco
                        for d, spans in runs)
 
         try:
-            if self.static_store.layout in DYNAMIC_BASE_LAYOUTS:
-                self._reconstruct_inputs_first(misses, metadata, infer_adapter, uploads, copy_mini, mini_slot_ids)
-            else:
+            if self.static_store.layout == V1CACHE_JENGA:
                 self._reconstruct_prefetched(misses, metadata, infer_adapter, uploads, copy_mini,
                                              lambda layer: {"mini_slot_ids": mini_slot_ids})
+            else:
+                self._reconstruct_inputs_first(misses, metadata, infer_adapter, uploads, copy_mini, mini_slot_ids)
         finally:
             # The pool owner fences compute before freeing slots, including during rollback.
             # Join even a partially submitted copy before handing those slots to another build.
             compute.wait_stream(self.copy_stream)
         for directory in uploads:
             del infer_adapter.pending_weights[directory]
+
+    def _paged_options(self, misses, split_kv):
+        if self.reconstruction_kernel == "bounded":
+            self.last_reconstruction_kernel = "bounded"
+            return paged_bounded_options(self, misses, self.reconstruction_workers)
+        if split_kv:
+            self.last_reconstruction_kernel = "paged_k_rope"
+        return {}
 
     def _reconstruct_inputs_first(self, misses, metadata, infer_adapter, uploads, copy_mini, mini_slot_ids):
         pool, store = self.mem_manager, self.static_store
@@ -231,12 +239,7 @@ class V1cacheJengaFullReconstructRuntime(LayerPrefetchMixin, CpuBaselineFullReco
         first_b = _trace_io("layer0_b")(self._copy_required_b)
         next_b = _trace_io("next_b")(self._copy_required_b)
         split_kv = store.layout == V1CACHE_JENGA2
-        paged_options = {}
-        if self.reconstruction_kernel == "bounded":
-            paged_options = paged_bounded_options(self, misses, self.reconstruction_workers)
-            self.last_reconstruction_kernel = "bounded"
-        elif split_kv:
-            self.last_reconstruction_kernel = "paged_k_rope"
+        paged_options = self._paged_options(misses, split_kv)
         key_ready = torch.cuda.Event()
         value_ready = torch.cuda.Event() if split_kv else None
 
@@ -266,6 +269,9 @@ class V1cacheJengaFullReconstructRuntime(LayerPrefetchMixin, CpuBaselineFullReco
                                          prepare_v=prepare_v if split_kv else None, fuse_paged_k_rope=split_kv,
                                          **paged_options)
 
+        self._upload_query_weights(uploads, misses)
+
+    def _upload_query_weights(self, uploads, misses):
         with torch.cuda.stream(self.copy_stream):
-            blocks = _prefill_blocks(pool, store.layer_num, uploads, set(misses))
+            blocks = _prefill_blocks(self.mem_manager, self.static_store.layer_num, uploads, set(misses))
             self.weight_h2d_bytes += _WeightQueue(blocks).copy()

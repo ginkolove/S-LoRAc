@@ -16,7 +16,7 @@ sys.path.insert(0, str(ROOT))
 from slora.common.prefix_modes import (
     FULL_RECONSTRUCT, FULL_REPREFILL, LAYER_PREFETCH, LAYER_SERIAL, LAYER_RETAINED, LAYER_ADAPTIVE, normalize_prefix_mode,
     add_full_reconstruct_layout_argument, STREAMED_RECONSTRUCT_LAYOUTS, B_FIRST_LAYOUTS,
-    add_reconstruction_arguments, resolve_reconstruction_options,
+    DEFAULT_FULLPREFIX_BUFFER_LAYERS, FULLPREFIX_V0, add_reconstruction_arguments, resolve_reconstruction_options,
     POOLED_MINI_LAYOUTS, TOKEN_ROW_MINI_LAYOUTS, PACKED_V1CACHE_LAYOUTS, PINGPONG_LAYOUTS, mini_kv_slots,
     LAYER_SERIAL_BINGXING, LAYER_SERIAL_ATTENTIONSTORE, layer_workspace_banks, prefix_storage_layout,
 )
@@ -133,7 +133,9 @@ def build_server(args):
         mini = args.unique_loras * mini_kv_slots(args.prefix_len, args.rank, config["hidden_size"], layout)
         query = args.batch_size * (args.query_len + args.output_len)
         simultaneous = layout in TOKEN_ROW_MINI_LAYOUTS or args.mode == LAYER_SERIAL_BINGXING
-        prefix_budget += args.prefix_len + (mini if simultaneous else max(0, mini - query))
+        if layout != FULLPREFIX_V0:
+            prefix_budget += args.prefix_len
+        prefix_budget += mini if simultaneous else max(0, mini - query)
     if args.mode == LAYER_ADAPTIVE:
         prefix_budget = args.unique_loras * args.prefix_len + (workspace + layers - 1) // layers
     if args.mode == LAYER_RETAINED:
@@ -173,11 +175,16 @@ def build_server(args):
         runtime = FullReprefillRuntime(args.prefix_len, model.mem_manager, cache, profiler)
     else:
         static = create_prefix_store(layout, args.prefix_len, {d: args.rank for d in dirs},
-                                     model.mem_manager, staging_rank=args.unique_loras * args.rank)
+                                     model.mem_manager, staging_rank=args.unique_loras * args.rank,
+                                     fullprefix_buffer_layers=getattr(args, "fullprefix_buffer_layers",
+                                                                      DEFAULT_FULLPREFIX_BUFFER_LAYERS))
         static.bind_key_rope(model._cos_cached[:args.prefix_len], model._sin_cached[:args.prefix_len])
         if args.nonzero_prefix:
             for tensor in static.base_k + static.base_v:
-                if static.base_slot_ids is None:
+                if layout == FULLPREFIX_V0:
+                    # Use the same GPU RNG sequence as the resident-layout reference.
+                    tensor.copy_(torch.empty_like(tensor, device=static.compute_device).normal_(std=0.02))
+                elif static.base_slot_ids is None:
                     tensor.normal_(std=0.02)
                 else:
                     values = tensor.new_empty((static.prefix_len, *tensor.shape[1:])).normal_(std=0.02)
@@ -186,7 +193,8 @@ def build_server(args):
                 for layer in range(layers):
                     # Preserve the resident fixture's RNG order for cross-layout comparisons.
                     values = (sources[layer] if layer < len(sources)
-                              else static.base_k[0].new_empty((static.prefix_len, static.total_rank)))
+                              else static.base_k[0].new_empty((static.prefix_len, static.total_rank),
+                                                              device=static.compute_device))
                     values.normal_(std=0.02)
                     if layer >= len(sources):
                         for directory in dirs:
@@ -311,7 +319,8 @@ def run_round(server, profiler, requests, output_len):
         result["layer_serial_attentionstore_h2d_bytes"] = runtime.h2d_bytes - prefix_bytes_before
     if cpu_layout:
         for name, value in runtime.transfer_stats().items():
-            result[name] = value if name.endswith("_peak_mini_slots") else value - counters_before[name]
+            gauge = name.endswith("_peak_mini_slots") or name.startswith("fullprefix_v0_buffer_")
+            result[name] = value if gauge else value - counters_before[name]
     elif host_upload:
         result["streamed_mini_h2d_bytes"] = runtime.mini_h2d_bytes - mini_before
         result["streamed_weight_h2d_bytes"] = runtime.weight_h2d_bytes - weights_before
@@ -386,7 +395,8 @@ def profile_one(args):
     ratios = []
     for phase in ("prefill", "decode"):
         for layer in range(memory.layer_num):
-            reconstruct = times.get((phase, layer, "reconstruct"), 0.0)
+            reconstruct = sum(times.get((phase, layer, operation), 0.0)
+                              for operation in ("reconstruct", "reconstruct_k", "reconstruct_v"))
             attention = times.get((phase, layer, "attention_kernel"), 0.0)
             compute = (times.get((phase, layer, "attention_sublayer"), 0.0)
                        + times.get((phase, layer, "ffn"), 0.0))

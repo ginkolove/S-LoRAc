@@ -9,7 +9,8 @@ from slora.common.lowra_reconstruct_kv import lowra_reconstruct_kv_batched
 from slora.common.lowra_reconstruct_bounded import lowra_reconstruct_bounded
 from slora.common.lowra_key_rope import reconstruct_paged_bounded, reconstruct_paged_k_rope, rotate_delta_k_add_base
 from slora.common.prefix_modes import (
-    TOKEN_ROW_MINI_LAYOUTS, FULL_REPREFILL, LAYER_SERIAL, LAYER_SERIAL_BINGXING, normalize_prefix_mode,
+    TOKEN_ROW_MINI_LAYOUTS, FULL_REPREFILL, LAYER_SERIAL, LAYER_SERIAL_BINGXING,
+    PAGED_WORKERS_PER_SM, normalize_prefix_mode,
 )
 
 
@@ -121,12 +122,16 @@ def cached_reconstruction_metadata(static, unique, infer_adapter, prefix_locs, c
 def paged_bounded_options(runtime, directories, worker_override, default_workers=None):
     """Select and record the batch's paged kernel settings before submitting its layers."""
     ranks = {runtime.static_store.lora_ranks[d] for d in directories}
-    rank = 32 if runtime.reconstruction_rank == 32 and ranks == {32} else 64
+    rank = runtime.reconstruction_rank
+    if rank not in PAGED_WORKERS_PER_SM or ranks != {rank}:
+        rank = 64
     workers = worker_override or default_workers
     if workers is None:
         workers = 12 * torch.cuda.get_device_properties(runtime.mem_manager.device).multi_processor_count
-    if rank == 32 and worker_override is None:
-        k_workers, v_workers = workers // 2, workers * 2
+    if rank != 64 and worker_override is None:
+        # The layer runtime caches the default grid size of 12 workers per SM.
+        k_per_sm, v_per_sm = PAGED_WORKERS_PER_SM[rank]
+        k_workers, v_workers = workers * k_per_sm // 12, workers * v_per_sm // 12
     else:
         k_workers = v_workers = workers
     runtime.last_reconstruction_workers = k_workers if k_workers == v_workers else None
@@ -137,7 +142,7 @@ def paged_bounded_options(runtime, directories, worker_override, default_workers
 def reconstruct_prefix_layer(static, infer_adapter, metadata, layer_id, out_k, out_v, *,
                              staged_mini=None, prefetch_next=None, mini_slot_ids=None, first_row=0,
                              prepare_v=None, fuse_paged_k_rope=False, paged_workers=None, uniform_mini_rank=False,
-                             paged_tuning_rank=64):
+                             paged_tuning_rank=64, staged_base=None, sides=(0, 1)):
     key_rope = getattr(static, "key_rope_cos", None) is not None
     if paged_workers is not None:
         if mini_slot_ids is None or static.layout in TOKEN_ROW_MINI_LAYOUTS:
@@ -145,7 +150,7 @@ def reconstruct_prefix_layer(static, infer_adapter, metadata, layer_id, out_k, o
         fuse_paged_k_rope = True
         if isinstance(paged_workers, int):
             paged_workers = (paged_workers, paged_workers)
-    base_slot_ids = getattr(static, "base_slot_ids", None)
+    base_slot_ids = getattr(static, "base_slot_ids", None) if staged_base is None else None
     b_buffer = infer_adapter.mem_manager.value_buffer[layer_id]
     if b_buffer.shape[1:] != (static.tp_k_head_num, static.head_dim):
         raise ValueError("adapter B packing does not match the local KV dimensions")
@@ -157,12 +162,12 @@ def reconstruct_prefix_layer(static, infer_adapter, metadata, layer_id, out_k, o
         mini_k = mini_v = staged_mini
     else:
         mini_k, mini_v = static.mini_k[layer_id], static.mini_v[layer_id]
-    for base, mini, b_locs, out, embed in (
-        (static.base_k[layer_id], mini_k, metadata.k_b_locs,
-         out_k, static.kv_embed_dim_k),
-        (static.base_v[layer_id], mini_v, metadata.v_b_locs,
-         out_v, static.kv_embed_dim_v),
-    ):
+    base_k, base_v = ((static.base_k[layer_id], static.base_v[layer_id])
+                      if staged_base is None else staged_base)
+    inputs = ((base_k, mini_k, metadata.k_b_locs, out_k, static.kv_embed_dim_k),
+              (base_v, mini_v, metadata.v_b_locs, out_v, static.kv_embed_dim_v))
+    for side in sides:
+        base, mini, b_locs, out, embed = inputs[side]
         if prepare_v is not None and out is out_v:
             prepare_v(layer_id)
         if paged_workers is not None:
@@ -193,8 +198,8 @@ def reconstruct_prefix_layer(static, infer_adapter, metadata, layer_id, out_k, o
             # K is queued on the compute stream. Submit the next layer's DMA
             # without waiting for this layer's V and RoPE launches.
             prefetch_next(layer_id + 1)
-    if key_rope and not fuse_paged_k_rope:
-        rotate_delta_k_add_base(static.base_k[layer_id], out_k, metadata.prefix_locs,
+    if key_rope and not fuse_paged_k_rope and 0 in sides:
+        rotate_delta_k_add_base(base_k, out_k, metadata.prefix_locs,
                                 static.key_rope_cos, static.key_rope_sin, first_row=first_row,
                                 base_slot_ids=base_slot_ids)
 

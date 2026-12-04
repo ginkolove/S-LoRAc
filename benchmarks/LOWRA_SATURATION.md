@@ -294,10 +294,12 @@ trace settings, rather than treating a short completion burst as peak capacity.
 to the paged `bounded` kernel with rank-64 tuning and a limit of 12 workers per
 SM for each projection. In `v1cache-jenga2`, each cache miss builds the full
 prefix KV once. A cache hit or decode reads the completed KV. Select
-`--reconstruction-kernel auto` to reproduce the original paged reconstruction. For uniform rank-32
-batches, pass `--reconstruction-rank 32` (server option
-`--lowra-reconstruction-rank 32`) to select the rank-32 tiles and limits of
-6 workers per SM for K and 24 for V. Other batches use the rank-64 tuning.
+`--reconstruction-kernel auto` to reproduce the original paged reconstruction.
+For uniform rank 8, 16 or 32, pass the matching `--reconstruction-rank`
+(server option `--lowra-reconstruction-rank`). The K/V worker limits per SM
+are 16/24 for rank 8, 24/24 for rank 16 and 6/24 for rank 32. Full reconstruction
+selects the profile from cache misses and layer-serial reconstruction uses the
+active adapters. A mixed or mismatched batch uses the rank-64 profile.
 `--reconstruction-workers N` sets both limits to N. Each run records its
 applied profile in `runtime.reconstruction_configurations`.
 

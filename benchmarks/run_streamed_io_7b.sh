@@ -75,7 +75,10 @@ case "$size" in 7b|13b) ;; *) echo "Model must be 7b or 13b" >&2; exit 2;; esac
 llama_memory_budget "$size"
 model="/data/hub/Llama-$size"
 case "$adapters" in 128|256) ;; *) echo "N must be 128 or 256" >&2; exit 2;; esac
-case "$rank" in 16|32|64|128) ;; *) echo "Rank must be 16, 32, 64 or 128" >&2; exit 2;; esac
+case "$rank:$action" in
+    8:v1cache-jenga2|16:*|32:*|64:*|128:*) ;;
+    *) echo "Rank must be 16, 32, 64 or 128 (v1cache-jenga2 also supports 8)" >&2; exit 2;;
+esac
 prefix=10000
 rate=5
 resident_card=0
@@ -145,8 +148,8 @@ run_layout() {
     shift 3
     local uuid
     local -a reconstruction=()
-    if [[ $layout == v1cache-jenga2 && $rank == 32 ]]; then
-        reconstruction=(--reconstruction-rank 32)
+    if [[ $layout == v1cache-jenga2 && $rank =~ ^(8|16|32)$ ]]; then
+        reconstruction=(--reconstruction-rank "$rank")
     fi
     uuid=$(nvidia-smi -i "$gpu" --query-gpu=uuid --format=csv,noheader)
     [[ "$uuid" == GPU-* ]] || { echo "Cannot identify physical GPU $gpu." >&2; return 1; }

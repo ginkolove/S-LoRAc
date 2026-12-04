@@ -49,6 +49,7 @@ class LowRAStaticPrefixStore:
         resident_mini_layers: Optional[int] = None,
         base_pool=None,
         dynamic_base=False,
+        base_buffers=None,
     ):
         self.prefix_len = int(prefix_len)
         self.lora_dirs = list(lora_dirs)
@@ -72,7 +73,9 @@ class LowRAStaticPrefixStore:
             rank_cursor += rank
 
         self.base_slot_ids = None
-        if dynamic_base:
+        if base_buffers is not None:
+            self.base_k, self.base_v = base_buffers
+        elif dynamic_base:
             self.base_k, self.base_v, self.base_slot_ids = base_pool.alloc_dynamic_base_prefix(self.prefix_len)
         elif base_pool is None:
             self.base_k = [torch.zeros((self.prefix_len, self.tp_k_head_num, self.head_dim),
@@ -81,6 +84,7 @@ class LowRAStaticPrefixStore:
                                        dtype=dtype, device=device) for _ in range(self.layer_num)]
         else:
             self.base_k, self.base_v = base_pool.reserve_base_prefix(self.prefix_len)
+        self.compute_device = base_pool.key_buffer[0].device if base_pool is not None else self.base_k[0].device
         resident_layers = resident_mini_layers
         if resident_layers is None:
             resident_layers = 1 if first_mini_layer_only else self.layer_num
@@ -114,9 +118,9 @@ class LowRAStaticPrefixStore:
         expected = (self.prefix_len, self.head_dim // 2)
         if cos.shape != expected or sin.shape != expected:
             raise ValueError("prefix key RoPE tables do not match the source dimensions")
-        if any(t.device != self.base_k[0].device or t.dtype != self.base_k[0].dtype
+        if any(t.device != self.compute_device or t.dtype != self.base_k[0].dtype
                or not t.is_contiguous() for t in (cos, sin)):
-            raise ValueError("prefix key RoPE must match BaseK device/dtype and be contiguous")
+            raise ValueError("prefix key RoPE must be contiguous and match the compute device and BaseK dtype")
         self.key_rope_cos, self.key_rope_sin = cos, sin
 
     @classmethod

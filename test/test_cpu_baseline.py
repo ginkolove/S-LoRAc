@@ -16,7 +16,8 @@ from slora.common.mem_allocator import MemoryAllocator
 from slora.common.prefix_modes import (
     CPU_BASELINE, CPU_FULL_UPLOAD_LAYOUTS, CPU_ZERO, FULL_RECONSTRUCT, TOKEN_ROW_MINI_LAYOUTS, TOPPINGS,
     PACKED_V1CACHE_LAYOUTS, POOLED_MINI_LAYOUTS, TOPPINGS_LAYOUTS, TOPPINGS_ONE,
-    DYNAMIC_BASE_LAYOUTS, V1CACHE_JENGA, V1CACHE_JENGA1, V1CACHE_JENGA2, mini_kv_slots,
+    DEFAULT_FULLPREFIX_BUFFER_LAYERS, DYNAMIC_BASE_LAYOUTS, FULLPREFIX_V0, V1CACHE_JENGA,
+    V1CACHE_JENGA1, V1CACHE_JENGA2, mini_kv_slots,
 )
 from slora.server.router.full_reprefill_req_queue import FullReprefillReqQueue
 from slora.server.router.model_infer.infer_adapter import StreamedInferAdapter
@@ -96,7 +97,20 @@ class CpuBaselineTests(unittest.TestCase):
             with self.subTest(layout=layout):
                 self._check_router_budget(layout)
 
-    def _check_router_budget(self, layout):
+    def test_fullprefix_depth_reaches_server_and_worker_budget(self):
+        from benchmarks.lowra_saturation_exp import parse_args, server_command
+        from slora.common.prefix_modes import fullprefix_buffer_slots
+        self.assertEqual(fullprefix_buffer_slots(33, 5, 2), 14)
+        self.assertEqual(fullprefix_buffer_slots(33, 2, 3), 33)
+        for depth in (1, 2, 3):
+            with self.subTest(depth=depth):
+                self._check_router_budget(FULLPREFIX_V0, depth)
+                with patch("sys.argv", ["bench", "--mode", FULL_RECONSTRUCT, "--output-dir", "/tmp/unused",
+                                        "--full-reconstruct-layout", FULLPREFIX_V0, "--fullprefix-buffer-layers", str(depth)]):
+                    command = server_command(parse_args(), Path("/tmp/stats"))
+                self.assertEqual(command[command.index("--fullprefix-buffer-layers") + 1], str(depth))
+
+    def _check_router_budget(self, layout, depth=DEFAULT_FULLPREFIX_BUFFER_LAYERS):
         from slora.server.input_params import InputParams
         from slora.server.router.manager import RouterManager
         params = InputParams(
@@ -106,20 +120,22 @@ class CpuBaselineTests(unittest.TestCase):
             enable_abort=False, dummy=True, no_lora_compute=False, no_lora_swap=False,
             no_kernel=False, no_mem_pool=False, bmm=False, no_lora=False, fair_weights=None,
             enable_lowra=True, lowra_shared_prefix_len=10000, lowra_prefix_mode=FULL_RECONSTRUCT,
-            full_reconstruct_layout=layout)
+            full_reconstruct_layout=layout, fullprefix_buffer_layers=depth)
         dirs = [f"dummy-lora-13b-rank-64-{i}" for i in range(128)]
         with patch.object(RouterManager, "_init_transport"):
             router = RouterManager("huggyllama/llama-13b", dirs, "HF", 1, 2, 0, 0, [0], params)
         self.assertTrue(params.swap)
         self.assertEqual(router.req_queue.full_reconstruct_layout, layout)
-        self.assertEqual((router.req_queue.max_total_tokens, router.req_queue.mini_slot_width), (55000, 5120))
-        self.assertEqual(params.lowra_static_token_num, 0 if layout in DYNAMIC_BASE_LAYOUTS else 10000)
+        charge = depth * 250 if layout == FULLPREFIX_V0 else 10000
+        self.assertEqual((router.req_queue.max_total_tokens, router.req_queue.mini_slot_width), (65000 - charge, 5120))
+        self.assertEqual(params.lowra_static_token_num, 0 if layout in DYNAMIC_BASE_LAYOUTS else charge)
         worker = SimpleNamespace(init_model=AsyncMock())
         with patch("slora.server.router.manager.start_model_process", new=AsyncMock(return_value=worker)):
             asyncio.run(router.wait_to_model_ready())
-        self.assertEqual(worker.init_model.await_args.args[4], 65000)
+        self.assertEqual(worker.init_model.await_args.args[4], 65000 - charge if layout == FULLPREFIX_V0 else 65000)
 
-    def fixture(self, device, layout=CPU_BASELINE, heads=1, fragment_base=False, ranks=None, **runtime_options):
+    def fixture(self, device, layout=CPU_BASELINE, heads=1, fragment_base=False, ranks=None,
+                depth=DEFAULT_FULLPREFIX_BUFFER_LAYERS, **runtime_options):
         width, prefix, layers = 32, 33, 3
         ranks = ranks or {"a": 7, "b": 19}  # Rows straddle slot boundaries, each last page has padding.
         pool = MemoryAllocator(520, 520, torch.float16, heads, width // heads, layers, device=device)
@@ -128,7 +144,7 @@ class CpuBaselineTests(unittest.TestCase):
             pool.free(first[::2])
             for bank in pool.key_buffer + pool.value_buffer:
                 bank.fill_(-17)
-        store = create_prefix_store(layout, prefix, ranks, pool)
+        store = create_prefix_store(layout, prefix, ranks, pool, fullprefix_buffer_layers=depth)
         if fragment_base:
             self.assertEqual(pool.static_base_slots, 0)
             torch.testing.assert_close(store.base_slot_ids, first[::2])
@@ -137,9 +153,13 @@ class CpuBaselineTests(unittest.TestCase):
                 self.assertTrue((bank[first[1::2]] == -17).all())
             pool.free(first[1::2])
         self.assertEqual(store.mini_k + store.mini_v, [])
-        self.assertEqual(pool.can_use_mem_size, pool.tot_size - prefix)
+        self.assertEqual(pool.can_use_mem_size, pool.tot_size if layout == FULLPREFIX_V0 else pool.tot_size - prefix)
         for view, bank in zip(store.base_k + store.base_v, pool.key_buffer + pool.value_buffer):
-            self.assertEqual(view.data_ptr(), bank.data_ptr())
+            if layout == FULLPREFIX_V0:
+                self.assertEqual(view.device.type, "cpu")
+                self.assertEqual(view.is_pinned(), device == "cuda")
+            else:
+                self.assertEqual(view.data_ptr(), bank.data_ptr())
             if store.base_slot_ids is None:
                 view.normal_(std=0.02)
             else:
@@ -149,7 +169,7 @@ class CpuBaselineTests(unittest.TestCase):
         occupied = pool.alloc(pool.can_use_mem_size)
         pool.free(occupied[::2])
         empty = pool.indexes[:0]
-        infer = StreamedInferAdapter([], empty, empty, empty, store.base_k[0].new_empty(0),
+        infer = StreamedInferAdapter([], empty, empty, empty, pool.key_buffer[0].new_empty(0),
                                      pool, {}, {}, 0, None, layout=layout)
         adapters = {}
         for d, r in ranks.items():
@@ -275,6 +295,30 @@ class CpuBaselineTests(unittest.TestCase):
         for layout in POOLED_MINI_LAYOUTS:
             with self.subTest(layout=layout):
                 self._check_mixed_ranks(layout)
+
+    @unittest.skipUnless(torch.cuda.is_available(), "CUDA required for staged BaseKV")
+    def test_fullprefix_prefetch_depths_and_retry(self):
+        for depth in (1, 2, 3):
+            with self.subTest(depth=depth):
+                self._check_mixed_ranks(FULLPREFIX_V0, depth=depth)
+        self._check_mixed_ranks(FULLPREFIX_V0, depth=2, reconstruction_kernel="auto")
+        pool, store, infer, cache, runtime, _ = self.fixture("cuda", FULLPREFIX_V0)
+        before = pool.mem_state.clone()
+        upload = store.upload_mini_layers
+
+        def fail_after_wrap(directory, runs, pool, layers, sides):
+            if layers == (1,) and sides == (1,):
+                raise RuntimeError("injected V upload failure")
+            return upload(directory, runs, pool, layers, sides)
+
+        requests = [dict(adapter_dir="a", input_id=[1])]
+        with patch.object(store, "upload_mini_layers", fail_after_wrap), self.assertRaisesRegex(RuntimeError, "injected"):
+            runtime.acquire_many(requests, infer)
+        self.assertTrue(torch.equal(pool.mem_state, before))
+        self.assertFalse(cache.entries)
+        self.assertIn("a", infer.pending_weights)
+        runtime.acquire_many(requests, infer)
+        self.assertNotIn("a", infer.pending_weights)
 
     @unittest.skipUnless(torch.cuda.is_available(), "CUDA required for paged BaseKV and RoPE")
     def test_scattered_dynamic_base_survives_reset_and_reconstruction(self):
@@ -424,6 +468,18 @@ class CpuBaselineTests(unittest.TestCase):
         self.assertEqual(runtime.weight_h2d_bytes, 16 * rank * pool.cell_size * store.layer_num)
         self.assertNotIn("b", infer.pending_weights)
         self.assertEqual(pool.can_use_mem_size, int(before.sum()) - store.prefix_len)
+
+    @unittest.skipUnless(torch.cuda.is_available(), "CUDA required for cold prefix reconstruction")
+    def test_small_rank_full_reconstruction_matches_fp32(self):
+        from slora.common import lowra_layer_runtime as layer_ops
+
+        for rank in (8, 16):
+            for layout in (V1CACHE_JENGA2, FULLPREFIX_V0):
+                with self.subTest(rank=rank, layout=layout), patch.object(
+                        layer_ops, "reconstruct_paged_bounded", wraps=layer_ops.reconstruct_paged_bounded) as project:
+                    self._check_mixed_ranks(layout, ranks={"a": rank, "b": rank},
+                                            fragment_base=layout == V1CACHE_JENGA2, reconstruction_rank=rank)
+                    self.assertEqual({call.kwargs["tuning_rank"] for call in project.call_args_list}, {rank})
 
     @unittest.skipUnless(torch.cuda.is_available(), "CUDA required for cold prefix reconstruction")
     def test_jenga2_rank32_tuning_uses_only_misses_and_skips_hits(self):
@@ -607,8 +663,11 @@ class CpuBaselineTests(unittest.TestCase):
                     expected = (base[layer].cpu().float() + delta).half()
                     torch.testing.assert_close(bank[layer][indices[d]].cpu(), expected, atol=5e-5, rtol=2e-3)
 
-    def _check_mixed_ranks(self, layout, fragment_base=False, heads=1):
-        pool, store, infer, cache, runtime, adapters = self.fixture("cuda", layout, heads=heads, fragment_base=fragment_base)
+    def _check_mixed_ranks(self, layout, fragment_base=False, heads=1, depth=DEFAULT_FULLPREFIX_BUFFER_LAYERS,
+                           **runtime_options):
+        pool, store, infer, cache, runtime, adapters = self.fixture("cuda", layout, heads=heads,
+                                                                   fragment_base=fragment_base, depth=depth,
+                                                                   **runtime_options)
         angles = torch.randn(store.prefix_len, pool.head_dim // 2, device="cuda")
         store.bind_key_rope(angles.cos().half(), angles.sin().half())
         requests = [dict(adapter_dir=d, input_id=[1]) for d in adapters]
@@ -625,7 +684,7 @@ class CpuBaselineTests(unittest.TestCase):
                         cos, sin = store.key_rope_cos.float()[:, None], store.key_rope_sin.float()[:, None]
                         delta = torch.cat((x*cos - y*sin, x*sin + y*cos), dim=-1)
                     base = bases[i] if store.base_slot_ids is None else bases[i][store.base_slot_ids]
-                    expected = base.float() + delta
+                    expected = base.to(delta.device).float() + delta
                     torch.testing.assert_close(buf[i][indices[d]].float(), expected, atol=1e-4, rtol=2e-3)
         cache.release_many(list(adapters))
         cold = runtime.transfer_stats()
@@ -636,11 +695,16 @@ class CpuBaselineTests(unittest.TestCase):
         runtime.acquire_many(requests, infer)
         self.assertEqual(runtime.mini_h2d_bytes, cold[name + "_mini_h2d_bytes"])
         self.assertEqual(runtime.weight_h2d_bytes, 2 * cold[name + "_weight_h2d_bytes"])
+        if layout == FULLPREFIX_V0:
+            self.assertEqual(runtime.base_h2d_bytes, 4 * store.layer_num * store.prefix_len * pool.cell_size)
+            self.assertEqual(len(store.stages), depth)
         cache.release_many(list(adapters))
         cache.evict_many(adapters)
         runtime.acquire_many(requests, infer)
         self.assertEqual(runtime.mini_h2d_bytes, 2 * cold[name + "_mini_h2d_bytes"])
         self.assertEqual(runtime.weight_h2d_bytes, 2 * cold[name + "_weight_h2d_bytes"])
+        if layout == FULLPREFIX_V0:
+            self.assertEqual(runtime.base_h2d_bytes, 2 * cold["fullprefix_v0_base_h2d_bytes"])
         if fragment_base:
             ids = store.base_slot_ids
             saved = [bank[ids].clone() for bank in pool.key_buffer + pool.value_buffer]

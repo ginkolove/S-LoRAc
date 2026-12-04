@@ -1,4 +1,4 @@
-"""Run the 128 rank-64 LoRA prefix sweep on physical GPUs 0 and 1."""
+"""Run the 128-LoRA prefix sweeps on physical GPUs 0 and 1."""
 
 import argparse
 import asyncio
@@ -20,6 +20,7 @@ from uuid import uuid4
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 from benchmarks.lmsys_maf_trace import load_trace, validate_run
+from slora.common.prefix_modes import PAGED_RECONSTRUCTION_RANKS, add_dummy_lora_host_argument
 
 
 TRACE_ROOT = ROOT / "benchmarks/results/main_maf_top128_traces"
@@ -27,23 +28,34 @@ QUEUES = {0: ("7b", "13b"), 1: ("30b",)}
 OREO_7B13B_QUEUES = {0: ("7b",), 1: ("13b",)}
 # Each row specifies prefix tokens, offered requests/second and sending seconds.
 POINTS = {
-    "7b": ((3000, 3, 70), (5000, 3, 70), (7000, 3, 50), (10000, 3, 50), (12000, 3, 50), (15000, 3, 50)),
-    "13b": ((3000, 3, 50), (5000, 3, 50), (7000, 2, 60), (10000, 2, 60), (12000, 2, 60)),
+    "7b": ((1000, 3, 70), (3000, 3, 70), (5000, 3, 70), (7000, 3, 50), (10000, 3, 50)),
+    "13b": ((1000, 3, 50), (3000, 3, 50), (5000, 3, 50), (7000, 2, 60), (10000, 2, 60)),
     "30b": ((1000, 2, 60), (2000, 2, 60), (3000, 2, 60), (4000, 2, 50), (5000, 2, 50)),
 }
+LONG_PREFIX_POINTS = {
+    "7b": ((12000, 3, 60), (15000, 3, 60)),
+    "13b": ((12000, 3, 60), (13000, 3, 60)),
+}
+SHORT_30B_REPREFILL = {"30b": tuple((prefix, 2, 10) for prefix in (2000, 3000, 4000, 5000))}
 FIELDS = ("gpu", "model", "prefix_tokens", "method", "rate_req_s", "send_s", "completed_requests",
           "req_s", "output_tok_s", "ttft_mean_ms", "ttft_p95_ms", "tpot_mean_ms", "tpot_request_count",
           "pool_tokens", "host_kv_physical_entries", "trace_sha256", "point_file")
+SSD_FIELDS = ("ssd_logical_entries", "ssd_physical_entries", "prefix_ssd_loads", "prefix_ssd_read_bytes",
+              "prefix_ssd_payload_bytes", "prefix_h2d_bytes")
 
 
-def methods(model, prefix, cpu_gb):
+def methods(model, cpu_gb, *, oreo_prefix=None, with_hcache=False, extra_oreo_layer_serial=False):
     yield "re-prefill", ["--mode", "active-reprefill"]
     yield "impress", ["--mode", "impress", "--impress-read-percent", "60", "--cpu-prefix-pool-gb", str(cpu_gb)]
     yield "attentionstore", ["--mode", "attentionstore", "--cpu-prefix-pool-gb", str(cpu_gb)]
-    if model != "30b":
+    if with_hcache:
+        yield "hcache", ["--mode", "hcache", "--cpu-prefix-pool-gb", str(cpu_gb)]
+    oreo_point = (model, oreo_prefix)
+    if model != "30b" and oreo_point != ("13b", 13000):
         yield "oreo-jenga2", ["--mode", "minikv-full_reconstruct", "--full-reconstruct-layout",
                               "v1cache-jenga2", "--reuse-next-reconstructed"]
-    if model == "30b" or (model, prefix) == ("13b", 12000):
+    extra_serial = extra_oreo_layer_serial and oreo_point in (("7b", 15000), ("13b", 10000))
+    if model == "30b" or oreo_point in (("13b", 12000), ("13b", 13000)) or extra_serial:
         yield "oreo-layer-serial", ["--mode", "layer_serial_bingxing"]
 
 
@@ -67,17 +79,24 @@ def replay_command(args, gpu, model, prefix, rate, duration, pool, trace, name, 
     # The existing re-prefill baseline reserves extra VRAM for the long-prefix FFN.
     # All methods on a model retain the same prefill scheduling limit.
     slots = {"7b": 120000, "13b": 62000}.get(model, pool) if name == "re-prefill" else pool
+    port, nccl_port, internal_port = 19880 + gpu, 39880 + gpu, 49880 + 8 * gpu
+    timeout = "86400"
+    if getattr(args, "reprefill_30b_short", False):
+        port, nccl_port, internal_port = 19891, 39891, 49904
+        timeout = "1800"
+    host_limit = []
+    if getattr(args, "dummy_lora_host_gib", None) is not None:
+        host_limit = ["--dummy-lora-host-gib", str(args.dummy_lora_host_gib)]
     return [sys.executable, "-u", "benchmarks/lowra_saturation_exp.py", *options,
-            "--model-dir", str(args.data_root / f"Llama-{model}"), "--dummy-adapters",
-            "--adapter-base", f"dummy-lora-{model}-rank-64", "--num-adapters", "128",
+            "--model-dir", str(args.data_root / f"Llama-{model}"), "--dummy-adapters", *host_limit,
+            "--adapter-base", f"dummy-lora-{model}-rank-{args.lora_rank}", "--num-adapters", "128",
             "--prefix-len", str(prefix), "--num-token", str(slots), "--batch-max-tokens", str(pool),
             "--scheduler", "online", "--workload-trace", str(trace), "--adapter-profile", "maf",
             "--maf-mapping", "top-n", "--data-seed", "42", "--seeds", "42", "--model-seed", "42",
             "--generation-mode", "trace", "--request-rates", str(rate), "--duration", str(duration),
             "--warmup", "0", "--steady-end", str(duration), "--preflight-requests", "2", "--send-full-prompt",
-            "--startup-timeout", "3600", "--request-timeout", "86400", "--drain-timeout", "86400",
-            "--port", str(19880 + gpu), "--nccl-port", str(39880 + gpu),
-            "--internal-port-start", str(49880 + 8 * gpu)]
+            "--startup-timeout", "3600", "--request-timeout", timeout, "--drain-timeout", timeout,
+            "--port", str(port), "--nccl-port", str(nccl_port), "--internal-port-start", str(internal_port)]
 
 
 async def run_command(command, env, log):
@@ -97,9 +116,13 @@ async def run_command(command, env, log):
         raise RuntimeError(f"exit {child.returncode}, see {log}")
 
 
-async def prepare_trace(args, model, prefix, rate, duration, env):
+async def prepare_trace(args, model, prefix, rate, duration, env, *, existing_only=False):
     directory = args.trace_dir / model / f"p{prefix}_r{rate}_t{duration}"
     path = directory / "trace.json"
+    if existing_only:
+        if not args.dry_run and not path.is_file():
+            raise FileNotFoundError(f"Missing frozen AttentionStore/Impress trace: {path}")
+        return path
     if args.dry_run:
         print(shlex.join(trace_command(args, model, prefix, rate, duration, path)))
         return path
@@ -166,7 +189,8 @@ async def run_case(dest, command, digest, rate, env):
 def write_csv(path, rows):
     temporary = path.with_suffix(".tmp")
     with temporary.open("w", newline="") as output:
-        writer = csv.DictWriter(output, fieldnames=FIELDS)
+        fields = FIELDS + SSD_FIELDS if rows and "ssd_logical_entries" in rows[0] else FIELDS
+        writer = csv.DictWriter(output, fieldnames=fields)
         writer.writeheader()
         writer.writerows(rows)
     temporary.replace(path)
@@ -180,12 +204,16 @@ def result_row(path, digest, gpu, model, prefix, rate, duration, name):
         raise ValueError(f"Invalid or mismatched replay in {path}")
     config = json.loads((path.parent / "manifest.json").read_text())["config"]
     stats = point.get("runtime", {}).get("prefix_cache_stats") or {}
-    return dict(gpu=gpu, model=model, prefix_tokens=prefix, method=name, rate_req_s=rate, send_s=duration,
+    row = dict(gpu=gpu, model=model, prefix_tokens=prefix, method=name, rate_req_s=rate, send_s=duration,
                 completed_requests=result["completed_requests"], req_s=result["completed_req_per_s_total"],
                 output_tok_s=result["output_tokens_per_s_total"], ttft_mean_ms=1000 * result["ttft_mean"],
                 ttft_p95_ms=1000 * result["ttft_p95"], tpot_mean_ms=result["tpot_mean_ms"],
                 tpot_request_count=result["tpot_request_count"], pool_tokens=config["num_token"],
                 host_kv_physical_entries=stats.get("host_prefix_entries"), trace_sha256=digest, point_file=str(path))
+    if config.get("prefix_ssd_dir"):
+        for key in SSD_FIELDS:
+            row[key] = stats[key]
+    return row
 
 
 async def run_queue(args, gpu):
@@ -203,18 +231,43 @@ async def run_queue(args, gpu):
                    SLORA_BENCHMARK_GPU_IDLE_MAX_MIB=str(args.gpu_idle_max_mib))
     rows = []
     queues = OREO_7B13B_QUEUES if args.oreo_7b13b else QUEUES
-    for model in queues[gpu]:
+    oreo_only = args.oreo_7b13b or args.paired_oreo
+    frozen_only = args.paired_reprefill or args.paired_oreo or args.hcache_only is not None
+    paired_workload = args.ssd_baselines is not None or frozen_only
+    points = LONG_PREFIX_POINTS if args.long_prefixes else POINTS
+    if args.reprefill_30b_short:
+        points = SHORT_30B_REPREFILL
+    elif (args.paired_oreo or args.hcache_only is not None) and not args.long_prefixes:
+        points = {model: cases + LONG_PREFIX_POINTS.get(model, ()) for model, cases in POINTS.items()}
+    for model in (points if paired_workload else queues[gpu]):
         pool = pool_tokens(model)
-        for prefix, rate, duration in POINTS[model]:
-            trace = await prepare_trace(args, model, prefix, rate, duration, env)
+        for prefix, rate, duration in points[model]:
+            if paired_workload:
+                rate, duration = 3, 60
+            trace = await prepare_trace(args, model, prefix, rate, duration, env, existing_only=frozen_only)
             digest = "" if args.dry_run else trace_digest(args, trace, model, prefix, rate, duration)
             if args.prepare_only:
                 continue
-            for name, options in methods(model, prefix, args.cpu_prefix_pool_gb):
-                if args.oreo_7b13b:
-                    if not name.startswith("oreo-"):
-                        continue
-                    options = [*options, "--reconstruction-kernel", "bounded", "--reconstruction-rank", "64"]
+            if args.hcache_only is not None:
+                suite = [("hcache", ["--mode", "hcache", "--prefix-ssd-dir", str(args.spill_dir),
+                                     "--hcache-share-ssd"])]
+            elif args.ssd_baselines is not None:
+                ssd = ["--prefix-ssd-dir", str(args.spill_dir)]
+                suite = [("attentionstore", ["--mode", "attentionstore", *ssd]),
+                         ("impress", ["--mode", "impress", "--impress-read-percent", "60", *ssd])]
+                if args.with_hcache:
+                    suite.append(("hcache", ["--mode", "hcache", *ssd]))
+            else:
+                suite = methods(model, args.cpu_prefix_pool_gb, oreo_prefix=prefix if args.paired_oreo else None,
+                                with_hcache=args.with_hcache, extra_oreo_layer_serial=args.extra_oreo_layer_serial)
+            for name, options in suite:
+                if (args.paired_reprefill or args.reprefill_30b_short) and name != "re-prefill":
+                    continue
+                if oreo_only and not name.startswith("oreo-"):
+                    continue
+                if name.startswith("oreo-") and (oreo_only or args.lora_rank != 64):
+                    options = [*options, "--reconstruction-kernel", "bounded",
+                               "--reconstruction-rank", str(args.lora_rank)]
                 dest = args.output_dir / model / f"p{prefix}" / name
                 command = replay_command(args, gpu, model, prefix, rate, duration, pool, trace, name, options)
                 if args.dry_run:
@@ -256,9 +309,32 @@ if __name__ == "__main__":
         "a separate interpreter with pyarrow and transformers."))
     parser.add_argument("--output-dir", type=Path, required=True)
     parser.add_argument("--gpu", type=int, choices=tuple(QUEUES), help="Run only this GPU's queue.")
-    parser.add_argument("--oreo-7b13b", action="store_true",
-                        help="Run rank-64 bounded Oreo only: 7B on GPU 0 and 13B on GPU 1, "
-                             "including the 13B 12K layer-serial comparison.")
+    parser.add_argument("--lora-rank", type=int, choices=PAGED_RECONSTRUCTION_RANKS,
+                        help="Rank of all 128 adapters (default 32 for --hcache-only, 64 otherwise).")
+    add_dummy_lora_host_argument(parser)
+    suites = parser.add_mutually_exclusive_group()
+    suites.add_argument("--oreo-7b13b", action="store_true",
+                        help="Run bounded Oreo only: 7B on GPU 0 and 13B on GPU 1.")
+    suites.add_argument("--ssd-baselines", metavar="SSD_DIR", type=Path,
+                        help="Run AttentionStore and Impress sequentially on GPU 0 for all 15 points at "
+                             "3 req/s for 60 seconds. Overflow prefixes share one file in SSD_DIR.")
+    suites.add_argument("--paired-reprefill", action="store_true",
+                        help="Run only Re-prefill on GPU 1 using the 15 frozen AttentionStore/Impress "
+                             "traces at 3 req/s for 60 seconds.")
+    suites.add_argument("--reprefill-30b-short", action="store_true",
+                        help="Run Re-prefill on GPU 1 at 2K, 3K, 4K, 5K with 2 req/s for 10 s per point.")
+    suites.add_argument("--paired-oreo", action="store_true",
+                        help="Run bounded Oreo on GPU 0 using the 19 frozen AttentionStore/Impress "
+                             "traces at 3 req/s for 60 seconds.")
+    suites.add_argument("--hcache-only", metavar="SSD_DIR", type=Path,
+                        help="Run only HCache on GPU 0 using the 19 frozen AttentionStore/Impress traces "
+                             "at 3 req/s for 60 seconds, sharing one physical SSD prefix per case.")
+    parser.add_argument("--long-prefixes", action="store_true",
+                        help="Select 7B 12K/15K and 13B 12K/13K in a paired suite.")
+    parser.add_argument("--extra-oreo-layer-serial", action="store_true",
+                        help="With --paired-oreo, also run layer_serial_bingxing for the selected 7B 15K and 13B 10K points.")
+    parser.add_argument("--with-hcache", action="store_true",
+                        help="Include whole-layer hidden-state restoration alongside the DRAM or SSD baselines.")
     parser.add_argument("--trace-dir", type=Path, default=TRACE_ROOT)
     parser.add_argument("--data-root", type=Path, default=Path("/data/hub"))
     parser.add_argument("--cpu-prefix-pool-gb", type=int,
@@ -272,15 +348,40 @@ if __name__ == "__main__":
     parser.add_argument("--dry-run", action="store_true", help="Print commands without files or GPUs.")
     parser.add_argument("--prepare-only", action="store_true", help="Prepare the frozen workloads on CPU.")
     args = parser.parse_args()
+    if args.lora_rank is None:
+        args.lora_rank = 32 if args.hcache_only is not None else 64
+    if args.dummy_lora_host_gib is not None and args.dummy_lora_host_gib <= 0:
+        parser.error("--dummy-lora-host-gib must be positive")
+    if args.extra_oreo_layer_serial and not args.paired_oreo:
+        parser.error("--extra-oreo-layer-serial requires --paired-oreo")
+    if args.with_hcache and (args.oreo_7b13b or args.paired_reprefill or args.reprefill_30b_short
+                             or args.paired_oreo or args.hcache_only is not None):
+        parser.error("--with-hcache selects the standard comparison or --ssd-baselines")
+    args.spill_dir = args.ssd_baselines or args.hcache_only
+    if args.long_prefixes and args.spill_dir is None and not (args.paired_reprefill or args.paired_oreo):
+        parser.error("--long-prefixes requires --ssd-baselines, --paired-reprefill, --paired-oreo or --hcache-only")
+    if args.spill_dir is not None:
+        if args.gpu == 1 or args.cpu_prefix_pool_gb is not None:
+            parser.error("the SSD experiment suites use GPU 0 and their own 400 GiB host budget")
+        args.spill_dir = args.spill_dir.resolve()
+        args.gpu = 0
+    if args.paired_reprefill or args.reprefill_30b_short:
+        if args.gpu == 0:
+            parser.error("the Re-prefill suites run on GPU 1")
+        args.gpu = 1
+    if args.paired_oreo:
+        if args.gpu == 1:
+            parser.error("--paired-oreo runs on GPU 0")
+        args.gpu = 0
     if args.gpu_release_timeout <= 2 or args.gpu_idle_max_mib < 0:
         parser.error("--gpu-release-timeout must exceed the 2-second sample interval "
                      "and --gpu-idle-max-mib must be nonnegative")
-    if args.cpu_prefix_pool_gb is None:
+    if args.cpu_prefix_pool_gb is None and args.spill_dir is None:
         # Both workers clamp this machine-wide ceiling against live RAM and cgroup
         # limits after loading the model/adapters and again during bank capture.
         physical_bytes = os.sysconf("SC_PHYS_PAGES") * os.sysconf("SC_PAGE_SIZE")
         args.cpu_prefix_pool_gb = (physical_bytes + 10**9 - 1) // 10**9
-    elif args.cpu_prefix_pool_gb < 1:
+    elif args.cpu_prefix_pool_gb is not None and args.cpu_prefix_pool_gb < 1:
         parser.error("--cpu-prefix-pool-gb must be at least 1")
     args.output_dir, args.trace_dir, args.data_root = (p.resolve() for p in
                                                       (args.output_dir, args.trace_dir, args.data_root))

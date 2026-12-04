@@ -41,7 +41,8 @@ from slora.common.service_cycles import ServiceCycleRecorder
 from slora.common.prefix_modes import (
     CPU_FULL_UPLOAD_LAYOUTS, DYNAMIC_BASE_LAYOUTS, PINGPONG_LAYOUTS, POOLED_MINI_LAYOUTS, STREAMED_RECONSTRUCT_LAYOUTS,
     TOPPINGS_JENGA, TOPPINGS_LAYOUTS, V1CACHE_JENGA, V1CACHE_JENGA1, V1CACHE_JENGA2,
-    LAYER_SERIAL_BINGXING, LAYER_SERIAL_ATTENTIONSTORE, prefix_storage_layout,
+    DEFAULT_FULLPREFIX_BUFFER_LAYERS, FULLPREFIX_V0, HCACHE, LAYER_SERIAL_BINGXING,
+    LAYER_SERIAL_ATTENTIONSTORE, fullprefix_buffer_slots, prefix_storage_layout,
 )
 
 
@@ -161,7 +162,17 @@ class RouterManager:
             if self.lora_ranks[hot_dir] != 64:
                 raise ValueError("fixed1-r64 requires a rank-64 adapter")
 
-        if (self.input_params.enable_lowra and self.input_params.lowra_shared_prefix_len > 0
+        if input_params.lowra_prefix_mode == HCACHE:
+            from slora.common.hcache import HCacheWorkspace
+            config = get_model_config(weightdir, dummy=input_params.dummy)
+            input_params.lowra_layer_num = config["num_hidden_layers"]
+            workspace = HCacheWorkspace(input_params.lowra_shared_prefix_len, config["hidden_size"],
+                                        input_params.lowra_layer_num, max(self.lora_ranks.values()))
+            input_params.lowra_static_token_num = workspace.pool_slots
+            input_params.max_total_token_num -= workspace.pool_slots
+            if input_params.max_total_token_num <= 0:
+                raise ValueError(f"HCache restoration workspace consumes {workspace.pool_slots} pool slots")
+        elif (self.input_params.enable_lowra and self.input_params.lowra_shared_prefix_len > 0
                 and self.input_params.lowra_prefix_mode not in FULL_REPREFILL_MODES):
             model_cfg = get_model_config(weightdir, dummy=input_params.dummy)
             self.input_params.lowra_layer_num = int(model_cfg["num_hidden_layers"])
@@ -173,6 +184,9 @@ class RouterManager:
                 source_tokens = 0
             elif layout in POOLED_MINI_LAYOUTS:
                 source_tokens = input_params.lowra_shared_prefix_len
+                if layout == FULLPREFIX_V0:
+                    source_tokens = fullprefix_buffer_slots(source_tokens, input_params.lowra_layer_num,
+                                                            input_params.fullprefix_buffer_layers)
                 input_params.mini_slot_width = int(model_cfg["hidden_size"]) // world_size
             elif layout in STREAMED_RECONSTRUCT_LAYOUTS:
                 input_params.streamed_staging_rank, source_tokens = streamed_layout_budget(
@@ -185,7 +199,9 @@ class RouterManager:
             self.input_params.lowra_static_token_num = 0 if layout in DYNAMIC_BASE_LAYOUTS else source_tokens
             self.input_params.max_total_token_num -= source_tokens
             region = "LowRA static region"
-            if layout in POOLED_MINI_LAYOUTS:
+            if layout == FULLPREFIX_V0:
+                region = "Shared BaseKV layer buffers"
+            elif layout in POOLED_MINI_LAYOUTS:
                 region = "Shared BaseKV in the dynamic pool" if layout in DYNAMIC_BASE_LAYOUTS else "BaseKV pinned in Unified Paging"
             if self.input_params.max_total_token_num <= 0:
                 raise ValueError(
@@ -208,7 +224,13 @@ class RouterManager:
                 raise ValueError("LowRA layer profiling uses the default S-LoRA FIFO scheduler, without SLO")
             if self.input_params.prefetch:
                 raise ValueError("disable adapter prefetch when profiling layer reconstruction")
-            if self.input_params.lowra_prefix_mode in FULL_REPREFILL_MODES:
+            if input_params.lowra_prefix_mode == HCACHE:
+                print(f"HCache restoration workspace: {workspace.gpu_bytes} bytes, "
+                      f"{input_params.max_total_token_num} slots available for adapters and KV")
+            elif self.prefix_storage_layout == FULLPREFIX_V0:
+                depth = min(input_params.fullprefix_buffer_layers, input_params.lowra_layer_num)
+                print(f"fullprefix-v0: host BaseKV and MiniKV, {depth} shared BaseK/BaseV buffer pairs")
+            elif self.input_params.lowra_prefix_mode in FULL_REPREFILL_MODES:
                 print("Full-reprefill: no static region; full prefixes, adapters and request KV "
                       "share the original Unified Paging pool")
             elif getattr(input_params, "full_reconstruct_layout", "resident") in TOPPINGS_LAYOUTS:
@@ -307,7 +329,7 @@ class RouterManager:
                     self.model_weightdir,
                     self.adapter_dirs,
                     (self.input_params.lowra_original_total_token_num
-                     if self.prefix_storage_layout in POOLED_MINI_LAYOUTS
+                     if self.prefix_storage_layout in POOLED_MINI_LAYOUTS and self.prefix_storage_layout != FULLPREFIX_V0
                      else self.input_params.max_total_token_num),
                     self.load_way,
                     self.mode,
@@ -918,6 +940,7 @@ def start_router_process(args, router_port, detokenization_port, model_rpc_ports
                                # mem_ratio=args.mem_ratio,
                                dummy=args.dummy,
                                dummy_adapters=getattr(args, "dummy_adapters", False),
+                               dummy_lora_host_gib=getattr(args, "dummy_lora_host_gib", None),
                                no_lora_swap=args.no_lora_swap,
                                no_lora_compute=args.no_lora_compute,
                                no_kernel=args.no_kernel,
@@ -930,6 +953,8 @@ def start_router_process(args, router_port, detokenization_port, model_rpc_ports
                                lowra_wait_slo_ms=args.lowra_wait_slo_ms,
                                lowra_prefix_mode=args.lowra_prefix_mode,
                                full_reconstruct_layout=getattr(args, "full_reconstruct_layout", "resident"),
+                               fullprefix_buffer_layers=getattr(args, "fullprefix_buffer_layers",
+                                                                DEFAULT_FULLPREFIX_BUFFER_LAYERS),
                                streamed_kv_b_first=getattr(args, "streamed_kv_b_first", False),
                                lowra_reconstruction_kernel=args.lowra_reconstruction_kernel,
                                lowra_reconstruction_workers=args.lowra_reconstruction_workers,
@@ -940,6 +965,8 @@ def start_router_process(args, router_port, detokenization_port, model_rpc_ports
                                lowra_pin_hot_adapters=args.lowra_pin_hot_adapters,
                                cpu_prefix_token_id=args.cpu_prefix_token_id,
                                cpu_prefix_pool_gb=args.cpu_prefix_pool_gb,
+                               prefix_ssd_dir=getattr(args, "prefix_ssd_dir", None),
+                               hcache_share_ssd=getattr(args, "hcache_share_ssd", False),
                                impress_read_percent=getattr(args, "impress_read_percent", None),
                                reuse_next_reconstructed=args.reuse_next_reconstructed,
                                cpu_fixed_hot_indices=args.cpu_fixed_hot_indices,

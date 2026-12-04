@@ -39,7 +39,10 @@ from .sampling_params import SamplingParams
 from .httpserver.manager import HttpServerManager
 from .detokenization.manager import start_detokenization_process
 from .router.manager import start_router_process
-from slora.common.prefix_modes import IMPRESS, add_impress_read_argument, add_full_reconstruct_layout_argument
+from slora.common.prefix_modes import (
+    IMPRESS, add_dummy_lora_host_argument, add_impress_read_argument,
+    add_full_reconstruct_layout_argument, add_prefix_ssd_argument,
+)
 from slora.common.prefix_modes import LAYER_SERIAL_ATTENTIONSTORE, LAYER_SERIAL_BINGXING, STREAMED_RECONSTRUCT_LAYOUTS
 
 from slora.utils.net_utils import alloc_can_use_network_port
@@ -436,7 +439,9 @@ def main():
                         help="Repeated shared prefix token used to prefill the benchmark CPU bank.")
     parser.add_argument("--cpu-fixed-hot-indices", type=int, nargs="+", default=(0, 1))
     add_impress_read_argument(parser)
-    parser.add_argument("--cpu-prefix-pool-gb", type=int, help="Cap physical host prefix KV in decimal GB. "
+    add_prefix_ssd_argument(parser)
+    parser.add_argument("--cpu-prefix-pool-gb", type=int, help="Cap the resident prefix bank in decimal GB. "
+                        "HCache stores per-adapter hidden states and can spill to --prefix-ssd-dir. "
                         "AttentionStore defaults to available RAM and shares whole sources when needed. "
                         "Impress also accepts this cap with dummy adapters. Other modes require dummy weights.")
     parser.add_argument("--reuse-next-reconstructed", action="store_true",
@@ -447,6 +452,7 @@ def main():
                         help="online: cap distinct running adapters; skip incompatible waiting requests.")
     parser.add_argument("--profile", action="store_true")
     parser.add_argument("--dummy-adapters", action="store_true", help="Generate adapter weights independently of the base model.")
+    add_dummy_lora_host_argument(parser)
     parser.add_argument("--batch-num-adapters", type=int, default=None)
     parser.add_argument("--enable-abort", action="store_true")
 
@@ -461,7 +467,7 @@ def main():
     parser.add_argument("--enable-lowra", action="store_true")
     parser.add_argument("--lowra-shared-prefix-len", type=int, default=0)
     parser.add_argument("--lowra-prefix-mode", type=normalize_prefix_mode, choices=PREFIX_MODES,
-                        default=FULL_REPREFILL, help="full-reprefill: prefix prefill + LRU; minikv-full_reconstruct: complete MiniKV reconstruction + LRU; minikv-layer_serial: per-forward layer reconstruction; layer_serial_bingxing: stream cold MiniKV and LoRA during layer-serial forward; layer_serial_attentionstore: alternate two GPU buffers for complete host prefix KV every forward; minikv-layer_retained: retain first K layers per active adapter and reconstruct the rest. Legacy names are accepted.")
+                        default=FULL_REPREFILL, help="full-reprefill: prefix prefill + LRU; hcache: restore full prefix KV from double-buffered per-layer hidden states on a miss; minikv-full_reconstruct: complete MiniKV reconstruction + LRU; minikv-layer_serial: per-forward layer reconstruction; layer_serial_bingxing: stream cold MiniKV and LoRA during layer-serial forward; layer_serial_attentionstore: alternate two GPU buffers for complete host prefix KV every forward; minikv-layer_retained: retain first K layers per active adapter and reconstruct the rest. Legacy names are accepted.")
     add_full_reconstruct_layout_argument(parser)
     parser.add_argument("--lowra-workspace-loras", type=int, default=None,
                         help="Optional active unique-LoRA limit for layer modes; no memory is preallocated.")

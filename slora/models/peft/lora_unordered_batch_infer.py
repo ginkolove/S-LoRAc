@@ -19,9 +19,10 @@ from slora._kernels import dispatch_bgmv
 
 class LoraUnorderedBatchInfer:
 
-    def __init__(self, base_model, adapters, infer_adapter=None, *, capture_kv=None):
+    def __init__(self, base_model, adapters, infer_adapter=None, *, capture_kv=None, capture_hidden=None):
         self.base_model = base_model
         self.capture_kv = capture_kv
+        self.capture_hidden = capture_hidden
 
         lora_layer_dim = [adapter.r if adapter is not None else 0 for adapter in adapters]
         self.max_lora_dim = max(lora_layer_dim)
@@ -127,7 +128,7 @@ class LoraUnorderedBatchInfer:
         infer_state.mem_manager = self.base_model.mem_manager
         if prefill_mem_index is not None and prefill_mem_index.numel() != total_token_num:
             raise ValueError("preallocated prefix indices must match the prefill token count")
-        if self.capture_kv is None:
+        if self.capture_kv is None and self.capture_hidden is None:
             infer_state.prefill_mem_index = (self.base_model.mem_manager.alloc(infer_state.total_token_num)
                                             if prefill_mem_index is None else prefill_mem_index)
             init_bloc(b_loc, b_seq_len, max_len_in_batch, infer_state.prefill_mem_index)
@@ -264,6 +265,8 @@ class LoraUnorderedBatchInfer:
         layer_infer = self.base_model.layers_infer[layer_id]
         # layer normalization
         input1 = layer_infer._att_norm(input_embs, infer_state, layer_weight)
+        if self.capture_hidden is not None:
+            self.capture_hidden(layer_id, input1)
         # fetch k, v
         cache_k, cache_v = layer_infer._pre_cache_kv(infer_state, layer_weight)
         # gen new q, k, v (batch different adapters)
@@ -271,10 +274,10 @@ class LoraUnorderedBatchInfer:
             self.lowra_frame.before_qkv(layer_id)
         q = self._lora_get_qkv(layer_id, input1, cache_k, cache_v, infer_state, no_lora_compute)
         input1 = None
-        if self.capture_kv is None:
-            layer_infer._post_cache_kv(cache_k, cache_v, infer_state, layer_weight)
-        else:
+        if self.capture_kv is not None:
             self.capture_kv(cache_k, cache_v)
+        elif self.capture_hidden is None:
+            layer_infer._post_cache_kv(cache_k, cache_v, infer_state, layer_weight)
         # compute attention
         if self.lowra_frame is not None:
             self.lowra_frame.before_attention(layer_id)

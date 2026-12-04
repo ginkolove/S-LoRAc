@@ -4,7 +4,8 @@ import torch
 
 from slora.common.full_reprefill import FullPrefixKVCache, FullReprefillRuntime
 from slora.common.prefix_modes import (
-    B_FIRST_LAYOUTS, CPU_FULL_UPLOAD_LAYOUTS, CPU_ZERO, FULL_RECONSTRUCT, PINGPONG_LAYOUTS,
+    B_FIRST_LAYOUTS, CPU_FULL_UPLOAD_LAYOUTS, CPU_ZERO, DEFAULT_FULLPREFIX_BUFFER_LAYERS,
+    FULLPREFIX_V0, FULL_RECONSTRUCT, PINGPONG_LAYOUTS,
     STREAMED_RECONSTRUCT_LAYOUTS, TOPPINGS, TOPPINGS_JENGA, TOPPINGS_LAYOUTS, TOPPINGS_ONE,
     V1CACHE_JENGA, V1CACHE_JENGA1, V1CACHE_JENGA2, V1CACHE_JENGA_LAYOUTS, resolve_reconstruction_options,
 )
@@ -13,9 +14,13 @@ from slora.common.lowra_layer_runtime import (
 )
 
 
-def create_prefix_store(layout, prefix_len, ranks, pool, staging_rank=None):
+def create_prefix_store(layout, prefix_len, ranks, pool, staging_rank=None, *,
+                        fullprefix_buffer_layers=DEFAULT_FULLPREFIX_BUFFER_LAYERS):
     from slora.common.lowra_static import LowRAStaticPrefixStore
 
+    if layout == FULLPREFIX_V0:
+        from slora.common.fullprefix_v0 import FullPrefixV0Store
+        return FullPrefixV0Store(prefix_len, ranks, pool, fullprefix_buffer_layers)
     if layout in TOPPINGS_LAYOUTS:
         from slora.common.toppings import ToppingsJengaPrefixStore, ToppingsOnePrefixStore, ToppingsPrefixStore
         stores = {TOPPINGS: ToppingsPrefixStore, TOPPINGS_ONE: ToppingsOnePrefixStore,
@@ -45,10 +50,10 @@ def create_full_reconstruct_runtime(layout, store, pool, cache, profiler=None, k
                                     reconstruction_kernel=None, reconstruction_workers=None, reconstruction_rank=None):
     if layout in V1CACHE_JENGA_LAYOUTS:
         from slora.common.cpu_baseline import V1cacheJengaFullReconstructRuntime
-        return V1cacheJengaFullReconstructRuntime(store, pool, cache, profiler,
-                                                  reconstruction_kernel=reconstruction_kernel,
-                                                  reconstruction_workers=reconstruction_workers,
-                                                  reconstruction_rank=reconstruction_rank)
+        from slora.common.fullprefix_v0 import FullPrefixV0Runtime
+        runtime = FullPrefixV0Runtime if layout == FULLPREFIX_V0 else V1cacheJengaFullReconstructRuntime
+        return runtime(store, pool, cache, profiler, reconstruction_kernel=reconstruction_kernel,
+                       reconstruction_workers=reconstruction_workers, reconstruction_rank=reconstruction_rank)
     resolve_reconstruction_options(FULL_RECONSTRUCT, reconstruction_kernel, reconstruction_workers,
                                    reconstruction_rank, full_reconstruct_layout=layout)
     if layout in TOPPINGS_LAYOUTS:

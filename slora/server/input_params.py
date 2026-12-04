@@ -1,8 +1,8 @@
 from slora.common.prefix_modes import (
     ATTENTIONSTORE_MODES, B_FIRST_LAYOUTS, FULL_REPREFILL, FULL_RECONSTRUCT, FULL_RECONSTRUCT_LAYOUTS,
-    HOST_PREFIX_MODES, IMPRESS, LAYER_ADAPTIVE,
+    ATTENTIONSTORE, DEFAULT_FULLPREFIX_BUFFER_LAYERS, HCACHE, IMPRESS, LAYER_ADAPTIVE,
     LAYER_SERIAL_ATTENTIONSTORE, LAYER_SERIAL_BINGXING, STREAMED_RECONSTRUCT_LAYOUTS,
-    normalize_prefix_mode, prefix_storage_layout, resolve_reconstruction_options,
+    normalize_prefix_mode, prefix_storage_layout, resolve_reconstruction_options, validate_host_prefix_cap,
 )
 from slora.common.space_plan_config import SpacePlanConfig
 
@@ -82,6 +82,10 @@ class InputParams:
         dummy_adapters=False,
         streamed_kv_b_first=False,
         lowra_reconstruction_rank=None,
+        prefix_ssd_dir=None,
+        hcache_share_ssd=False,
+        dummy_lora_host_gib=None,
+        fullprefix_buffer_layers=DEFAULT_FULLPREFIX_BUFFER_LAYERS,
     ) -> None:
         self.max_req_total_len = max_req_total_len
         self.nccl_port = int(nccl_port)
@@ -104,6 +108,9 @@ class InputParams:
                 not enable_lowra or self.lowra_prefix_mode != FULL_RECONSTRUCT):
             raise ValueError(f"{full_reconstruct_layout} layout requires MiniKV full reconstruction")
         self.full_reconstruct_layout = full_reconstruct_layout
+        if fullprefix_buffer_layers not in (1, 2, 3):
+            raise ValueError("fullprefix-buffer-layers must be 1, 2 or 3")
+        self.fullprefix_buffer_layers = fullprefix_buffer_layers
         if streamed_kv_b_first and not streamed:
             raise ValueError("streamed-kv-b-first requires the streamed layout")
         self.streamed_kv_b_first = streamed_kv_b_first or full_reconstruct_layout in B_FIRST_LAYOUTS
@@ -127,6 +134,10 @@ class InputParams:
 
         self.dummy = dummy
         self.dummy_adapters = dummy or dummy_adapters
+        if dummy_lora_host_gib is not None and (not isinstance(dummy_lora_host_gib, int) or dummy_lora_host_gib <= 0
+                                                or not self.dummy_adapters or not self.swap or no_lora_swap):
+            raise ValueError("--dummy-lora-host-gib requires a positive GiB limit and swappable generated adapters")
+        self.dummy_lora_host_gib = dummy_lora_host_gib
         self.no_lora_compute = no_lora_compute
         self.no_lora_swap = no_lora_swap
         # self.no_lora_copy = no_lora_copy
@@ -150,12 +161,19 @@ class InputParams:
         self.lowra_pin_hot_adapters = int(lowra_pin_hot_adapters)
         self.cpu_prefix_token_id = cpu_prefix_token_id
         if cpu_prefix_pool_gb is not None:
-            if cpu_prefix_pool_gb < 1 or not enable_lowra or self.lowra_prefix_mode not in HOST_PREFIX_MODES:
-                raise ValueError("--cpu-prefix-pool-gb needs a positive decimal GB cap and a CPU prefix mode")
-            if not (dummy or self.lowra_prefix_mode in ATTENTIONSTORE_MODES
+            if not enable_lowra:
+                raise ValueError("--cpu-prefix-pool-gb requires LowRA")
+            validate_host_prefix_cap(self.lowra_prefix_mode, cpu_prefix_pool_gb, prefix_ssd_dir)
+            if not (dummy or self.lowra_prefix_mode in (*ATTENTIONSTORE_MODES, HCACHE)
                     or (self.lowra_prefix_mode == IMPRESS and dummy_adapters)):
-                raise ValueError("--cpu-prefix-pool-gb needs dummy weights, impress with dummy adapters, or attentionstore")
+                raise ValueError("--cpu-prefix-pool-gb needs dummy weights, impress with dummy adapters, attentionstore or hcache")
         self.cpu_prefix_pool_gb = cpu_prefix_pool_gb
+        if prefix_ssd_dir is not None and (not enable_lowra or self.lowra_prefix_mode not in (ATTENTIONSTORE, IMPRESS, HCACHE)):
+            raise ValueError("--prefix-ssd-dir requires AttentionStore, Impress or HCache")
+        self.prefix_ssd_dir = prefix_ssd_dir
+        if hcache_share_ssd and (self.lowra_prefix_mode != HCACHE or prefix_ssd_dir is None):
+            raise ValueError("--hcache-share-ssd requires HCache and --prefix-ssd-dir")
+        self.hcache_share_ssd = hcache_share_ssd
         self.impress_read_percent = impress_read_percent
         self.reuse_next_reconstructed = reuse_next_reconstructed
         self.cpu_fixed_hot_indices = cpu_fixed_hot_indices

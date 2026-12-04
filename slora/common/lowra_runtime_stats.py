@@ -52,7 +52,7 @@ def snapshot(server):
     mini_slots = sum(slots.numel() for slots in getattr(server.infer_adapter, "mini_pages", {}).values())
     if getattr(runtime, "mode", None) == LAYER_SERIAL_ATTENTIONSTORE:
         transfer = runtime.transfer_stats()
-    elif base_slots:
+    elif base_slots or hasattr(runtime, "base_h2d_bytes"):
         transfer = dict(base_prefix_slots=base_slots, **runtime.transfer_stats())
         if hasattr(server.infer_adapter, "mini_pages"):
             transfer["layer_serial_bingxing_active_mini_slots"] = mini_slots

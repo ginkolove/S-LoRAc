@@ -21,7 +21,7 @@ class LoraTpPartAdapter:
 
     def __init__(self, tp_rank, world_size, lora_dir, network_config,
                  swap=False, dummy=False, no_lora_swap=False, prefetch_stream=None, v1cache_packed=False,
-                 compact_dummy_host=False):
+                 compact_dummy_host=False, dummy_host_entry=None):
         assert world_size == 1
         self.tp_rank_ = tp_rank
         self.world_size_ = world_size
@@ -43,7 +43,13 @@ class LoraTpPartAdapter:
 
         self.prefetch_stream = prefetch_stream
 
-        if compact_dummy_host and dummy and swap and not no_lora_swap:
+        if dummy_host_entry is not None:
+            if not dummy or not swap or no_lora_swap:
+                raise ValueError("a shared dummy LoRA host pool requires generated and swappable adapters")
+            destinations, initialize = dummy_host_entry
+            for layer, destination in zip(self.layers, destinations):
+                layer.bind_dummy_host_weights(destination, initialize)
+        elif compact_dummy_host and dummy and swap and not no_lora_swap:
             heads = network_config["num_attention_heads"]
             head_dim = network_config["hidden_size"] // heads
             packed = torch.empty((len(self.layers), 2, 4 * self.r, heads, head_dim),

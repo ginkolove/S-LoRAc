@@ -1,13 +1,15 @@
-"""Layer-wise prefetch of complete DRAM-resident prefix KV into the serving pool."""
+"""Layer-wise prefetch of host or SSD prefix KV into the serving pool."""
 
 from concurrent.futures import Future, ThreadPoolExecutor, wait
+from contextlib import ExitStack, closing
 
 import torch
 
 from slora.common.full_reprefill import FullPrefixFrame, FullPrefixKVCache, FullReprefillRuntime
 from slora.common.mem_allocator import contiguous_slot_runs
-from slora.common.prefix_modes import ATTENTIONSTORE
+from slora.common.prefix_modes import ATTENTIONSTORE, IMPRESS
 from slora.common.prefix_source_cache import ActivePrefixCache
+from slora.common.ssd_prefix import STAGING_BYTES
 
 
 def _destination_chunks(slots, rows_per_chunk):
@@ -54,17 +56,22 @@ class StagedPrefixUploader:
                 consumed.synchronize()
             slab = self.staging[index]
             slab[:len(rows)].copy_(rows)
-            for offset, physical, count in spans:
-                payload = slab.narrow(0, offset, count)
-                dst.narrow(0, physical, count).copy_(payload, non_blocking=True)
-                self.h2d_bytes += payload.numel() * payload.element_size()
+            if torch.is_tensor(spans):
+                # Impress scatters sampled rows in one GPU operation per DMA chunk.
+                dst.index_copy_(0, spans, slab[:len(rows)].to(dst.device, non_blocking=True))
+            else:
+                for offset, physical, count in spans:
+                    payload = slab.narrow(0, offset, count)
+                    dst.narrow(0, physical, count).copy_(payload, non_blocking=True)
+            self.h2d_bytes += rows.numel() * rows.element_size()
             self.staging_used[index] = self.copy_stream.record_event()
             self.next_slab = 1 - index
 
 
 class AttentionStoreCache(ActivePrefixCache, StagedPrefixUploader):
     def __init__(self, prefix_len, pool, bank):
-        super().__init__(prefix_len, pool, ATTENTIONSTORE, bank=bank)
+        mode = IMPRESS if bank.impress_order is not None else ATTENTIONSTORE
+        super().__init__(prefix_len, pool, mode, bank=bank)
         self._init_uploader(pool, bank)
         self.pending = {}
 
@@ -72,10 +79,19 @@ class AttentionStoreCache(ActivePrefixCache, StagedPrefixUploader):
         super().reset_access_stats()
         self.h2d_loads = 0
         self.h2d_bytes = 0
+        self.ssd_loads = 0
+        if self.bank.ssd is not None:
+            self.bank.ssd.read_bytes = 0
 
     def access_stats(self):
-        return dict(super().access_stats(), prefix_h2d_loads=self.h2d_loads,
-                    prefix_h2d_bytes=self.h2d_bytes)
+        stats = dict(super().access_stats(), prefix_h2d_loads=self.h2d_loads, prefix_h2d_bytes=self.h2d_bytes)
+        if self.bank.ssd_dir is not None:
+            stats.update(ssd_physical_entries=int(self.bank.ssd is not None),
+                         ssd_logical_entries=len(self.bank.source_for) - len(self.bank.physical_dirs),
+                         prefix_ssd_loads=self.ssd_loads, prefix_ssd_payload_bytes=self.ssd_loads * self.bank.transfer_bytes,
+                         prefix_ssd_read_bytes=self.bank.ssd.read_bytes if self.bank.ssd else 0,
+                         prefix_staging_budget_bytes=STAGING_BYTES)
+        return stats
 
     def acquire_many(self, requests, build_prefixes):
         return FullPrefixKVCache.acquire_many(self, requests, self._start_load)
@@ -85,9 +101,18 @@ class AttentionStoreCache(ActivePrefixCache, StagedPrefixUploader):
             raise ValueError("prefix token IDs differ from the prefilled CPU bank")
         sources = []
         for directory in directories:
-            entry = self.bank.entries[self.bank.source_for[directory]]
-            chunks = _destination_chunks(locations[directory], self.bank.staging_rows)
-            sources.append((entry, chunks))
+            source = self.bank.source_for[directory]
+            entry = None if self.bank.ssd is not None and source == self.bank.ssd_source else self.bank.entries[source]
+            slots = locations[directory]
+            padding = None
+            if self.bank.impress_order is None:
+                chunks = _destination_chunks(slots, self.bank.staging_rows)
+            else:
+                ordered = slots.index_select(0, self.bank.impress_order)
+                ordered.record_stream(self.copy_stream)
+                chunks = ordered[:self.bank.transfer_tokens].split(self.bank.staging_rows)
+                padding = ordered[self.bank.transfer_tokens:]
+            sources.append((entry, chunks, padding))
         load = _PrefixLoad(directories, len(self.mem_manager.key_buffer))
         # Earlier readers of recycled pool slots run on the serving stream.
         available = torch.cuda.current_stream(self.device).record_event()
@@ -96,16 +121,26 @@ class AttentionStoreCache(ActivePrefixCache, StagedPrefixUploader):
 
     def _upload(self, load, sources, available):
         try:
-            with torch.cuda.device(self.device), torch.cuda.stream(self.copy_stream), torch.no_grad():
+            with torch.cuda.device(self.device), torch.cuda.stream(self.copy_stream), torch.no_grad(), ExitStack() as stack:
                 self.copy_stream.wait_event(available)
+                cold_count = sum(entry is None for entry, _, _ in sources)
+                tokens = self.bank.transfer_tokens
+                if cold_count and tokens:
+                    reads = stack.enter_context(closing(self.bank.ssd.prefetch(cold_count, tokens)))
                 for layer, ready in enumerate(load.layers):
-                    for entry, chunks in sources:
-                        key, value = entry[layer]
-                        self._copy_tensor(key, self.mem_manager.key_buffer[layer], chunks)
-                        self._copy_tensor(value, self.mem_manager.value_buffer[layer], chunks)
+                    for entry, chunks, padding in sources:
+                        destinations = self.mem_manager.key_buffer[layer], self.mem_manager.value_buffer[layer]
+                        if padding is not None and padding.numel():
+                            for dst in destinations:
+                                dst.index_fill_(0, padding, 0)
+                        if tokens:
+                            pair = next(reads) if entry is None else entry[layer]
+                            for src, dst in zip(pair, destinations):
+                                self._copy_tensor(src[:tokens], dst, chunks)
                     event = self.copy_stream.record_event()
                     if layer == len(load.layers) - 1:
                         self.h2d_loads += len(sources)
+                        self.ssd_loads += cold_count
                     ready.set_result(event)
         except Exception as exc:
             # The slab or destination can be reused only after any partial DMA completes.
@@ -154,7 +189,7 @@ class AttentionStoreCache(ActivePrefixCache, StagedPrefixUploader):
 class AttentionStoreRuntime(FullReprefillRuntime):
     def __init__(self, prefix_len, pool, cache, profiler=None):
         super().__init__(prefix_len, pool, cache, profiler)
-        self.mode = ATTENTIONSTORE
+        self.mode = cache.source_mode
 
     def prepare(self, adapter_dirs, infer_adapter=None, prefix_by_dir=None, reserve_tokens=0):
         frame = super().prepare(adapter_dirs, infer_adapter, prefix_by_dir, reserve_tokens)
