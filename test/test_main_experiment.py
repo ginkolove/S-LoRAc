@@ -1,5 +1,6 @@
 import asyncio
 from collections import Counter, defaultdict
+import csv
 import json
 from pathlib import Path
 import shlex
@@ -97,6 +98,18 @@ class MainExperimentTests(unittest.TestCase):
             modes[point].append("layer_serial_bingxing")
         self.assertEqual(expanded_modes, modes)
 
+        count_sweep = rows("--oreo-adapter-count", "200")
+        expected = {point: variants for point, variants in modes.items()
+                    if point[0] in ("Llama-7b", "Llama-13b") and int(point[1]) >= 3000}
+        actual = defaultdict(list)
+        for row in count_sweep:
+            model, prefix, trace, rate, duration, count, adapter, generation = workload(row)
+            name = Path(model).name
+            self.assertEqual((row[1], count, rate, duration), ("0", "200", "3", "60"))
+            self.assertEqual(Path(trace), main.TRACE_ROOT / name.removeprefix("Llama-") / f"p{prefix}_r3_t60/trace.json")
+            actual[name, prefix].append(row[row.index("--mode") + 1])
+        self.assertEqual(actual, expected)
+
     def test_gpu1_reprefill_reuses_the_gpu0_traces_in_order(self):
         base = [sys.executable, main.__file__, "--dry-run", "--output-dir", "/unused"]
 
@@ -145,6 +158,44 @@ class MainExperimentTests(unittest.TestCase):
             self.assertEqual(first[first.index("--workload-trace")+1], second[second.index("--workload-trace")+1])
         self.assertEqual([Path(row[row.index("--model-dir") + 1]).name for row in rows],
                          ["Llama-7b"] * 10 + ["Llama-13b"] * 10 + ["Llama-30b"] * 10)
+
+    def test_paired_frozen_baselines_cover_7b_and_13b_from_3k(self):
+        argv = [sys.executable, main.__file__, "--dry-run", "--output-dir", "/unused",
+                "--paired-baselines-7b13b", "/unused/spill", "--num-adapters", "200", "--lora-rank", "64"]
+        rows = [shlex.split(line) for line in subprocess.check_output(argv, text=True).splitlines()]
+        cases = defaultdict(list)
+        for row in rows:
+            def flag(name):
+                return row[row.index(name) + 1]
+
+            self.assertEqual(row[:2], ["GPU", "0"])
+            model = Path(flag("--model-dir")).name.removeprefix("Llama-")
+            prefix = int(flag("--prefix-len"))
+            mode = flag("--mode")
+            cases[model, prefix].append(mode)
+            self.assertEqual((flag("--num-adapters"), flag("--request-rates"), flag("--duration")),
+                             ("200", "3", "60"))
+            self.assertEqual(Path(flag("--workload-trace")), main.TRACE_ROOT / model / f"p{prefix}_r3_t60/trace.json")
+            if mode == "active-reprefill":
+                self.assertNotIn("--prefix-ssd-dir", row)
+            else:
+                self.assertEqual(flag("--prefix-ssd-dir"), "/unused/spill")
+            self.assertEqual("--hcache-share-ssd" in row, mode == "hcache")
+        expected = {"7b": (3000, 5000, 7000, 10000, 12000, 15000), "13b": (3000, 5000, 7000, 10000, 12000, 13000)}
+        self.assertEqual(cases, {(model, prefix): ["active-reprefill", "attentionstore", "hcache"]
+                                 for model, prefixes in expected.items() for prefix in prefixes})
+
+    def test_mixed_csv_adds_ssd_fields_after_reprefill_completes_first(self):
+        with tempfile.TemporaryDirectory() as directory:
+            dest = Path(directory) / "gpu0.csv"
+            re_prefill = dict(method="re-prefill", completed_requests=190)
+            attentionstore = dict(method="attentionstore", completed_requests=190, ssd_logical_entries=12,
+                                  ssd_physical_entries=1)
+            main.write_csv(dest, [re_prefill, attentionstore])
+            with dest.open(newline="") as stream:
+                rows = list(csv.DictReader(stream))
+            self.assertEqual([r["method"] for r in rows], ["re-prefill", "attentionstore"])
+            self.assertEqual([r["ssd_logical_entries"] for r in rows], ["", "12"])
 
     def test_dry_run_covers_the_matrix_without_opening_gpus_or_creating_files(self):
         with tempfile.TemporaryDirectory() as directory:

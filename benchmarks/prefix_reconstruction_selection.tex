@@ -1,0 +1,59 @@
+% !TeX program = xelatex
+\documentclass[UTF8,a4paper,11pt]{ctexart}
+\usepackage[margin=2.3cm]{geometry}
+\usepackage{amsmath}
+\usepackage{algorithm}
+\usepackage{algpseudocode}
+\floatname{algorithm}{算法}
+\algrenewcommand{\algorithmicrequire}{\textbf{输入}}
+\algrenewcommand{\algorithmicensure}{\textbf{输出}}
+\begin{document}
+
+\begin{algorithm}[ht]
+\caption{等显存约束下基于前缀复用的启动模式选择}
+\label{alg:prefix-mode}
+\small
+\begin{algorithmic}[1]
+\Require 前缀长度 $P$，目标显存 $M$，请求长度 $(s_i,g_i)_{i=1}^{n}$，有序 LoRA ID 或热度分布 $\boldsymbol p$
+\Require 完整命中步时 $t_F^{\mathrm{hit}}(x)$，逐层总步时 $t_L(x)$，完整构建增量 $c_F(x,k)$
+\Ensure 完整重构 $F$、串行逐层重构 $L$，或显存不可行 $\bot$
+\State 取已知顺序的 LoRA ID $(a_i)_{i=1}^{n}$，仅有热度时用固定种子按 $\boldsymbol p$ 独立采样
+\State $\mathcal W \gets \langle (a_i,s_i,g_i)\rangle_{i=1}^{n}$
+\ForAll{$j\in\{F,L\}$}
+  \State $S_j \gets \Call{MatchPeak}{j,P,M}$ \Comment{使该模式实测进程显存峰值对齐 $M$}
+  \State $\mathcal E_j \gets \Call{Replay}{j,\mathcal W,P,S_j}$ \Comment{每步取满足准入约束的最大 batch}
+\EndFor
+\If{$\mathcal E_F=\bot \land \mathcal E_L=\bot$}
+  \State \Return $\bot$
+\ElsIf{$\mathcal E_F=\bot$}
+  \State \Return $L$
+\ElsIf{$\mathcal E_L=\bot$}
+  \State \Return $F$
+\EndIf
+\State $T_F^{\mathrm{hit}} \gets \sum_{(x,k)\in\mathcal E_F} t_F^{\mathrm{hit}}(x)$
+\State $H_F \gets \sum_{(x,k)\in\mathcal E_F} c_F(x,k)$ \Comment{实际需要支付的完整重建时间}
+\State $T_L \gets \sum_{(x,k)\in\mathcal E_L} t_L(x)$ \Comment{已包含逐层重构}
+\If{$H_F < T_L - T_F^{\mathrm{hit}}$}
+  \State \Return $F$
+\EndIf
+\State \Return $L$
+\end{algorithmic}
+\end{algorithm}
+
+$s_i$ 和 $g_i$ 分别为请求的私有输入长度和解码步数。
+只有长度均值时，每个参考请求取相同的代表长度。
+两次回放从空缓存开始，按相同顺序完成同一组请求。
+\textsc{Replay} 跟踪在途请求的私有 KV、前缀引用和空闲页淘汰，返回按时间排列的事件 $(x,k)$，
+无法在预算内继续服务时返回 $\bot$。
+$x$ 记录执行阶段、batch 大小、上下文长度、活跃 LoRA 和输入驻留状态，
+$k$ 为该批去重后的新建完整前缀数。
+$c_F(x,k)$ 取相同形状下冷构建相对命中的额外墙钟时间，且 $c_F(x,0)=0$。
+
+若每份完整构建的平均增量为 $C$，记 $m$ 为每个请求触发的平均完整构建次数，
+$G=\sum_i g_i>0$，$\bar g=G/n$。
+令 $\tau_F=T_F^{\mathrm{hit}}/G$，$\tau_L=T_L/G$，上述选择完整模式的判据等价于
+\[
+  mC < \bar g\,(\tau_L-\tau_F).
+\]
+
+\end{document}
